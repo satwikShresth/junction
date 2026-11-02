@@ -1,0 +1,52 @@
+diff --git a/src/backend/postmaster/postmaster.c b/src/backend/postmaster/postmaster.c
+index 5798b62..d3448c1 100644
+--- a/src/backend/postmaster/postmaster.c
++++ b/src/backend/postmaster/postmaster.c
+@@ -66,6 +66,7 @@
+ #include "postgres.h"
+ 
+ #include <unistd.h>
++#include <spawn.h>
+ #include <signal.h>
+ #include <time.h>
+ #include <sys/wait.h>
+@@ -4595,20 +4596,33 @@ internal_forkexec(int argc, char *argv[], Port *port)
+ 	/* Insert temp file name after --fork argument */
+ 	argv[2] = tmpfilename;
+ 
+-	/* Fire off execv in child */
+-	if ((pid = fork_process()) == 0)
++	/*
++	 * Start the child with posix_spawn() instead of fork() + execv().  The
++	 * child exec's right away anyway, and posix_spawn() also works where
++	 * fork() does not (e.g. the Junction library OS, which only supports
++	 * vfork-style process creation).  As in fork_process(), flush stdio and
++	 * start the child with signals blocked so it can install its handlers
++	 * before unblocking.
++	 */
+ 	{
+-		if (execv(postgres_exec_path, argv) < 0)
++		sigset_t	save_mask;
++		int			rc;
++
++		fflush(NULL);
++		sigprocmask(SIG_SETMASK, &BlockSig, &save_mask);
++		rc = posix_spawn(&pid, postgres_exec_path, NULL, NULL, argv, environ);
++		sigprocmask(SIG_SETMASK, &save_mask, NULL);
++		if (rc != 0)
+ 		{
++			errno = rc;
+ 			ereport(LOG,
+ 					(errmsg("could not execute server process \"%s\": %m",
+ 							postgres_exec_path)));
+-			/* We're already in the child process here, can't return */
+-			exit(1);
++			return -1;
+ 		}
+ 	}
+ 
+-	return pid;					/* Parent returns pid, or -1 on fork failure */
++	return pid;					/* Parent returns pid, or -1 on failure */
+ }
+ #else							/* WIN32 */
+ 

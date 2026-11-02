@@ -1,0 +1,171 @@
+# Running PostgreSQL on Junction — compatibility roadmap
+
+Status as of 2026-10-28, tested on CloudLab `c6525-25g` (node0, AMD EPYC 7302P,
+Ubuntu 24.04, kernel 6.8), Junction `306b7d1`, PostgreSQL 16.15 (Ubuntu package),
+TUN/TAP networking.
+
+Native baseline: `pgbench -c 4 -T 5` → ~4,600 tps.
+
+## Update 2026-11-02: EXEC_BACKEND Postgres runs on Junction
+
+Tested on CloudLab `c6620` (Xeon Gold 5512U, 56 cores, NVMe), TAP networking,
+PostgreSQL 16.15 built from source with `-DEXEC_BACKEND -DWAIT_USE_POLL`.
+Postgres starts, all background processes run as Junction processes, and
+pgbench completes with no failed transactions. Scripts and the Postgres patch
+are in `experiments/postgres/`.
+
+Changes that got it there:
+
+| Blocker | Fix | Where |
+|---|---|---|
+| `shmget` ENOSYS | SysV shm (`shmget/shmat/shmdt/shmctl`): segments live in their own global address range, so every process attaches at the same address | `junction/kernel/shm.cc`, `mm.h` |
+| `fork()` ENOSYS in `internal_forkexec` | Postgres patch: `posix_spawn()` instead of `fork()+execv()` | `experiments/postgres/pg-exec-backend-posix-spawn.patch` |
+| Pipe read returned EINTR on SIGCHLD (Postgres's `postgres -V` self-check failed) | Blocking pipe/eventfd waits return `ERESTARTSYS`, so `SA_RESTART` is honored as on Linux | `junction/fs/pipe.h`, `eventfd.cc` |
+| `setsockopt(TCP_NODELAY)` EINVAL (Postgres drops every connection) | TCP sockets accept `TCP_NODELAY`, keepalive and buffer options (no-ops in Caladan) | `junction/net/tcp_socket.h` |
+| `getrusage` ENOSYS | Implemented from Junction's runtime counters | `junction/kernel/time.cc` |
+| Files owned by uid 0 | `stat` reports the `-u/-g` credentials | `junction/fs/fs.h` |
+
+First numbers (8 clients, 10 s, scale 10). **Not a fair comparison yet**:
+Junction runs in TAP mode (no directpath), and pgbench shares the machine.
+
+| Workload | Native stock (TCP loopback) | Native EXEC_BACKEND | Junction EXEC_BACKEND (TAP) |
+|---|---|---|---|
+| Select-only TPS | 281.9k | — | 142.8k |
+| TPC-B TPS | 34.4k | — | 18.8k |
+| New connection per txn: connect time | 1.2 ms | 3.0 ms | 3.0 ms |
+
+Known gaps:
+- `sync_file_range` is ENOSYS: Postgres warns "could not flush dirty data" at
+  checkpoints (a write-back hint only; `fsync` still provides durability).
+- SIGINT to `junction_run` does not reach the postmaster, so there is no clean
+  shutdown; the run script kills it and Postgres does crash recovery next start.
+- Next: real NIC (directpath) and a separate client node before benchmarking.
+
+## What happens today
+
+Running `postgres -D <datadir>` under `junction_run`, each blocker in order:
+
+| # | Symptom | Cause | Status |
+|---|---------|-------|--------|
+| 1 | `"root" execution of the PostgreSQL server is not permitted` | Junction reports uid 0 unless told otherwise | **Worked around**: pass `-u <uid> -g <gid>` to `junction_run` |
+| 2 | `invalid value for parameter "lc_messages": "en_US.UTF-8"` | Junction's bundled glibc (`install/lib`) doesn't see the host locale archive | **Worked around**: `initdb --locale=C` |
+| 3 | `data directory ... has wrong ownership` | `InodeToStats` zeroes `st_uid`/`st_gid` (`junction/fs/fs.h`), so every file is root-owned | **Patched** (uncommitted): report configured uid/gid |
+| 4 | `could not open file "global/pg_control": Operation not permitted` | Host FS is read-only unless built with `WRITEABLE_LINUX_FS` (`linuxfs.cc:21`) | **Worked around**: `scripts/build.sh -w` |
+| 5 | `Unsupported system call 29:shmget` → FATAL | No SysV shared memory in Junction | **Open** — Phase 1 |
+| 6 | (next, from source) postmaster `fork()` → `ENOSYS` | `DoClone` accepts only vfork and thread flags (`junction/kernel/proc.cc:123`); confirmed with a probe | **Open** — Phase 2, by design |
+
+Other problems found in the source that PostgreSQL will hit after #5 and #6:
+
+- **`signalfd` is a stub.** It never becomes readable (`junction/fs/file.cc:773`). PostgreSQL 14+ on Linux waits on latches with epoll plus signalfd, so cross-process wakeups (SIGURG) would be lost and backends would stall.
+- **A signal-killed process looks like a normal exit.** Junction kills by calling `exit_group(128 + signo)` (`junction/kernel/signal.cc:100`), so `waitpid` never reports `WIFSIGNALED`. A probe child killed with SIGTERM showed up as exit code 143. The postmaster's crash handling depends on this.
+- **Shared anonymous mappings become private.** `mmap(MAP_SHARED|MAP_ANONYMOUS)` is silently made private (`junction/kernel/mm.cc:781`).
+- **Missing syscalls:** `sync_file_range`, `getrusage`, `posix_fadvise` (`fadvise64` exists), and `shmget`/`shmat`/`shmdt`/`shmctl`.
+
+These already exist in Junction: `vfork`/`posix_spawn` with exec, `kill`/`tgkill`, global
+futex table that ignores `FUTEX_PRIVATE` (POSIX semaphores in shared memory
+should work), epoll, poll, AF_UNIX sockets, `setsid`, `fsync`/`fdatasync`, `flock`.
+
+## Strategy
+
+Real `fork()` doesn't fit Junction's design. Every process in a container shares one host address space, so a copy-on-write copy of the parent at the same virtual addresses isn't possible. The README's advice to use `posix_spawn` instead of `fork` (the fish shell) points the same way.
+
+PostgreSQL already has a fork-free mode, **`EXEC_BACKEND`**, which it uses on Windows.
+The postmaster starts each child by exec'ing `postgres --fork<type>`,
+passes its state through a file, and the child reattaches shared memory
+with `shmat()` at a fixed address. That fits Junction well:
+
+- vfork+exec already works.
+- Every process is in the same host address space, so "attach at the same address" means the child's memory map records a mapping that already exists. No host remap is needed.
+
+So the plan is to **build PostgreSQL with `EXEC_BACKEND`, swap its one `fork()` for
+vfork+exec, and add SysV shared memory to Junction.**
+
+## What the paper says, and how it shapes the plan
+
+From Fried et al., *Making Kernel Bypass Practical for the Cloud with Junction*, NSDI '24:
+
+- **fork is out by design (§6.1).** "Junction is a single address space OS, so it cannot fork to create new uProcs." Junction takes over `vfork()` + `execve()` and loads the new program at an empty spot in the same address space. This confirms the `EXEC_BACKEND` route. A consequence: **at most one uProc per instance may be non-PIE**, so the PostgreSQL build must be PIE. It is by default with Ubuntu's GCC; check with `file postgres`.
+- **uProcs in an instance aren't isolated from each other (§6.1, §4.1).** Trusting processes ("sidecars") share an instance "potentially without memory isolation." The postmaster and its backends are one trust domain, so one instance per PostgreSQL cluster is the intended model. It also means SysV shm can be implemented as plain shared pointers, with no page-table tricks.
+- **Storage conflicts with the security model (§4.2).** The paper's threat model gives an instance *read-only* access to a chroot jail, and only `open`, `close`, `pread64` and `mmap` reach the host filesystem. That is meant for loading binaries through the shared page cache, not for a database writing a WAL. `WRITEABLE_LINUX_FS` (blocker #4) widens the seccomp filter (`junction/syscall/seccomp.cc:106`), so it sits outside the paper's isolation guarantees. **This is a real design decision, not just a build flag** (see Phase 0.5).
+- **Syscalls go through Junction's own glibc (§6.2).** Junction swaps glibc at load time and turns syscalls into function calls. That explains blocker #2: the locale archive lookup belongs to Junction's glibc, not the host's. It's also why `posix_spawn`, `system()` and semaphores work: glibc's `sem_*` reach Junction's `futex`, which is keyed by address across the instance.
+- **The gains come from networking and kernel time (§8, Table 4, Fig. 7).** The paper's wins (1.6–7×) are for network-bound apps that spend 44–86% of their time in the kernel. They come from kernel-bypass NIC queues and syscalls-as-function-calls. In Fig. 7, the TAP-driver baseline is the slowest configuration by far. Expect PostgreSQL's upside to depend on how much of its time is network and syscalls versus disk I/O and lock waits. Measure that natively before tuning (Phase 3.0).
+- **UIPI is Intel Sapphire Rapids only (§9, App. A).** On our AMD nodes Junction falls back to `tgkill`/`rt_sigreturn` for signals. The paper found UIPI matters mostly for fine-grained timeslicing, not for typical apps, so this isn't a blocker for PostgreSQL.
+
+## Phase 0 — Environment (done)
+
+- [x] CloudLab profile, Junction build, iokerneld TUN/TAP mode (`dtap0` = 192.168.127.1, container = 192.168.127.7)
+- [x] `-u/-g` flags, `--locale=C`, `build.sh -w`
+- [x] `st_uid`/`st_gid` patch in `junction/fs/fs.h`
+- [ ] Fold the fixes into the CloudLab profile (Rust installed as the wrong user; `-w` build)
+- [ ] **0.5 — Choose a storage model.** This decides what "PostgreSQL on Junction" means:
+  - **Writable host FS** (`build.sh -w`). Durable, and simplest for development. It weakens the paper's isolation (the host filesystem becomes writable through seccomp). Fine for research and benchmarking on CloudLab.
+  - **Junction memfs for `PGDATA`.** Keeps the read-only jail model, but nothing survives a restart (WAL and fsync are a no-op). Good for throughput experiments in the paper's style. It needs a way to seed the data directory, because `initdb` would have to run inside the instance.
+  - **Later: storage through the network** (for example a remote block or file service over Junction's TCP stack). This matches the paper's direction (§4.2 considered 9P) and is the only option that keeps durability *and* the threat model. It's out of scope for bring-up.
+
+## Phase 1 — Junction kernel work
+
+1. **SysV shared memory** (`shmget`, `shmat`, `shmdt`, `shmctl`). This blocks everything else.
+   - Keep a container-wide segment table keyed by `key_t`, with an id, size, mode, owner and attach count.
+   - `shmat(id, NULL)` maps fresh memory the first time.
+   - `shmat(id, addr)` for an existing segment records the existing mapping in the caller's `MemoryMap` and returns `addr`, without allocating new host memory.
+   - `shmdt` decrements the attach count. Process exit/exec must detach without unmapping host memory that others still use.
+   - `shmctl`: `IPC_STAT` with an accurate **`shm_nattch`** (PostgreSQL uses it as the "is another postmaster alive" interlock), `IPC_RMID` freed on last detach, and `IPC_SET` (can be a no-op).
+   - Add a gtest next to `junction/kernel` tests: two processes via `posix_spawn` attaching the same segment.
+2. **Correct `waitpid` status for signal deaths.** Record the signal number and return `__W_EXITCODE(0, sig)` instead of exiting with `128 + sig`. Check that `WIFSIGNALED`/`WTERMSIG` work.
+3. **Add `sync_file_range` as a no-op** returning 0, or forward it to the host. **Add `getrusage`**, filled from the thread's CPU time so a zeroed struct isn't the only option. **Add `posix_fadvise` as a no-op.**
+4. **Real `signalfd`** (can wait if the Phase 2 workaround is used): a file that becomes readable when one of its masked signals is pending for the process, and delivers `signalfd_siginfo`.
+5. **Locale lookup**: point Junction's glibc at `/usr/lib/locale/locale-archive` (symlink into `install/lib/locale`, or set the path at glibc configure time). Untested; the glibc versions may not match.
+
+## Phase 2 — PostgreSQL build
+
+Build PostgreSQL 16 from source. Distro binaries can't be used because `EXEC_BACKEND` is a compile-time option.
+
+```bash
+./configure --prefix=/local/pg16 CPPFLAGS="-DEXEC_BACKEND -DWAIT_USE_POLL" --without-icu
+```
+
+- Keep it PIE (the default). Junction places every exec'd uProc at a different address, and only one non-PIE program can exist per instance (paper §6.1).
+
+- `EXEC_BACKEND`: postmaster children are started by exec, not fork.
+- `WAIT_USE_POLL`: latches use poll plus a self-pipe instead of epoll plus signalfd, which avoids the signalfd stub. Drop this flag once Phase 1.4 lands.
+- **Patch `internal_forkexec()`** in `src/backend/postmaster/postmaster.c`. On Unix it still calls `fork_process()` and then `execv()`. Replace that with `vfork()` + `execv()`, or `posix_spawn()`, and move the child-side setup in `fork_process()` (OOM-score reset, `fflush`) to before the spawn or drop it. This should be about 20 lines.
+- Check for other direct `fork()` callers. `system()` and `popen()` in glibc already use `posix_spawn`. `logging_collector` (syslogger) should stay off at first.
+
+Runtime config (`postgresql.conf`):
+
+```
+shared_memory_type = sysv          # EXEC_BACKEND reattaches through shmat
+dynamic_shared_memory_type = sysv  # posix DSM needs MAP_SHARED of /dev/shm files
+huge_pages = off
+logging_collector = off
+listen_addresses = '*'
+checkpoint_flush_after = 0         # avoid sync_file_range until Phase 1.3
+bgwriter_flush_after = 0
+backend_flush_after = 0
+max_parallel_workers_per_gather = 0  # keep DSM out of the picture at first
+```
+
+## Phase 3 — Bring-up and validation
+
+0. Profile native PostgreSQL first: run `perf stat -e 'syscalls:sys_enter_*'` and `perf top` during pgbench to get the kernel-time share (the paper's Table 4 metric) and see which syscalls dominate. This sets a realistic ceiling for what Junction can improve.
+1. Run `postgres --single` under Junction. It needs no postmaster children and no shared-memory reattach, so it tests the filesystem, locale and syscall layer alone.
+2. Run the postmaster, then connect locally with `psql -h 192.168.127.7`.
+3. `make installcheck` (PostgreSQL's regression suite) against the Junction-hosted server. Compare failures with a native `EXEC_BACKEND` build on the same node so Junction bugs can be told apart from `EXEC_BACKEND` quirks.
+4. Kill a backend with `SIGKILL` and confirm the postmaster restarts crash recovery. This validates Phase 1.2.
+5. Load from node1: route `192.168.127.0/24` through node0 (`ip route add 192.168.127.0/24 via 10.10.1.1` on node1, plus IP forwarding on node0), then run `pgbench` from node1.
+
+## Phase 4 — Performance and polish
+
+- Move from TUN/TAP to ConnectX `vfio` mode on the experiment NIC (DirectPath is disabled under TUN/TAP, so benchmark numbers mean nothing until then).
+- Measure exec-per-connection cost. `EXEC_BACKEND` pays for an exec on each new connection, so put pgbouncer in front of it or use `-C`-free pgbench runs.
+- Real `signalfd`, then rebuild without `WAIT_USE_POLL` to use epoll.
+- Consider shared `MAP_SHARED` anonymous memory across vfork children (needed for `shared_memory_type=mmap` and for other multi-process servers).
+- Upstream the generic fixes (SysV shm, wait status, syscall stubs, stat uid) to JunctionOS.
+
+## Reproducing what was run
+
+node0 holds `/local/pgj_try.sh`. It runs initdb natively and then starts postgres under Junction:
+
+```bash
+JOPTS="--strace" T=40 /local/pgj_try.sh   # log: /local/pgj_run.log
+```
