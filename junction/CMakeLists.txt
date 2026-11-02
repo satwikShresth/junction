@@ -177,6 +177,12 @@ add_subdirectory(shim)
 add_subdirectory(snapshot)
 add_subdirectory(syscall)
 
+# Experimental: KVM guest-mode library for real fork() (docs/kvm-fork-plan.md).
+option(JUNCTION_KVM "Build the experimental KVM guest-mode library" OFF)
+if (JUNCTION_KVM)
+  add_subdirectory(kvm)
+endif()
+
 # Build junction
 add_library(junction
   junction.cc
