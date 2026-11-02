@@ -17,6 +17,7 @@ extern "C" {
 #include "junction/fs/advisory_lock.h"
 #include "junction/fs/file.h"
 #include "junction/junction.h"
+#include "junction/junction.h"
 #include "junction/snapshot/cereal.h"
 
 namespace junction {
@@ -144,6 +145,8 @@ inline void InodeToStats(const Inode &ino, struct stat *buf) {
   buf->st_ino = ino.get_inum();
   buf->st_mode = ino.get_mode();
   buf->st_nlink = ino.get_nlink();
+  buf->st_uid = GetCfg().get_uid();
+  buf->st_gid = GetCfg().get_gid();
 }
 
 // ISoftLink is an inode type for soft links

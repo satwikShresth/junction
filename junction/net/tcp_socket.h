@@ -3,6 +3,7 @@
 
 extern "C" {
 #include <sys/ioctl.h>
+#include <netinet/tcp.h>
 }
 
 #include <memory>
@@ -209,12 +210,56 @@ class TCPSocket : public IPSocket {
   }
 
  protected:
+  // Options that applications commonly set but Caladan's TCP stack has no
+  // knob for: it never delays small segments (so TCP_NODELAY is always in
+  // effect) and has no keepalive or tunable buffers. Accept them so callers
+  // such as PostgreSQL (which drops a connection if TCP_NODELAY fails) work.
+  Status<void> SetSockOptImpl(int level, int optname,
+                              std::span<const std::byte> optval) override {
+    if (optval.size() < sizeof(int)) return MakeError(EINVAL);
+    int val = *reinterpret_cast<const int *>(optval.data());
+    if (level == IPPROTO_TCP) {
+      switch (optname) {
+        case TCP_NODELAY:
+        case TCP_KEEPIDLE:
+        case TCP_KEEPINTVL:
+        case TCP_KEEPCNT:
+        case TCP_USER_TIMEOUT:
+        case TCP_QUICKACK:
+          return {};
+        default:
+          return MakeError(ENOPROTOOPT);
+      }
+    }
+    if (level != SOL_SOCKET) return MakeError(EINVAL);
+    switch (optname) {
+      case SO_KEEPALIVE:
+        keepalive_ = val != 0;
+        return {};
+      case SO_SNDBUF:
+      case SO_RCVBUF:
+      case SO_OOBINLINE:
+        return {};
+      default:
+        return MakeError(ENOPROTOOPT);
+    }
+  }
+
   Status<size_t> GetSockOptImpl(int level, int optname,
                                 std::span<std::byte> value) const override {
+    if (level == IPPROTO_TCP) {
+      if (optname != TCP_NODELAY) return MakeError(ENOPROTOOPT);
+      if (value.size() < sizeof(int)) return MakeError(EINVAL);
+      *reinterpret_cast<int *>(value.data()) = 1;
+      return sizeof(int);
+    }
     if (level != SOL_SOCKET) return MakeError(EINVAL);
     int ret;
     Status<void> rret;
     switch (optname) {
+      case SO_KEEPALIVE:
+        ret = keepalive_ ? 1 : 0;
+        break;
       case SO_ACCEPTCONN:
         ret = state_ == SocketState::kSockListening ? 1 : 0;
         break;
@@ -241,6 +286,8 @@ class TCPSocket : public IPSocket {
   }
 
  private:
+  bool keepalive_{false};  // reported back only; Caladan has no keepalive
+
   void SetupPollSource() override {
     PollSource &s = get_poll_source();
     if (state_ == SocketState::kSockListening)

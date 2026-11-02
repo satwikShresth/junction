@@ -48,6 +48,10 @@ brk
 mmap
 mprotect
 munmap
+shmget
+shmat
+shmdt
+shmctl
 madvise
 newfstatat
 statfs
@@ -186,6 +190,7 @@ capget
 capset
 prctl
 times
+getrusage
 msync:::stub
 sched_setaffinity:::stub
 set_robust_list:::stub

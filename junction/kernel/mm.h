@@ -264,6 +264,15 @@ class alignas(kCacheLineSize) MemoryMap {
     mem_areas_.Insert({base, base + len});
   }
 
+  // Reserves (or releases) a range of the shared address space that belongs
+  // to no process. Used for System V shared memory segments.
+  static Status<uintptr_t> AllocateGlobalRegion(size_t len) {
+    return AllocateMMRegion(len);
+  }
+  static void FreeGlobalRegion(uintptr_t start, size_t len) {
+    FreeMMRegion(start, start + len);
+  }
+
   [[nodiscard]] static size_t get_nr_non_reloc() { return nr_non_reloc_maps_; }
 
   static rt::Spin &global_lock() { return mm_lock_; };

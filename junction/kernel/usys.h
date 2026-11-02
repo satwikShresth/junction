@@ -22,6 +22,8 @@ struct rseq;
 
 #include <cstdint>
 
+struct shmid_ds;
+
 namespace junction {
 
 extern "C" {
@@ -108,6 +110,12 @@ intptr_t usys_mmap(void *addr, size_t len, int prot, int flags, int fd,
 long usys_mprotect(void *addr, size_t len, int prot);
 long usys_munmap(void *addr, size_t len);
 long usys_madvise(void *addr, size_t len, int hint);
+
+// System V shared memory (kernel/shm.cc)
+long usys_shmget(key_t key, size_t size, int shmflg);
+intptr_t usys_shmat(int shmid, const void *shmaddr, int shmflg);
+long usys_shmdt(const void *shmaddr);
+long usys_shmctl(int shmid, int cmd, struct shmid_ds *buf);
 
 // Net
 long usys_socket(int domain, int type, int protocol);
@@ -210,6 +218,7 @@ long usys_clock_getres(clockid_t clockid, struct timespec *res);
 long usys_clock_gettime(clockid_t clockid, struct timespec *tp);
 time_t usys_time(time_t *tloc);
 long usys_times(struct tms *buf);
+long usys_getrusage(int who, struct rusage *usage);
 
 // Misc
 ssize_t usys_getrandom(char *buf, size_t buflen, unsigned int flags);

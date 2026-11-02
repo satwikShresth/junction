@@ -39,6 +39,27 @@ long usys_times(struct tms *buf) {
   return 0;
 }
 
+// CPU time is Junction's per-thread/per-process runtime, reported as user
+// time (as usys_times does). Other fields (faults, context switches, maxrss)
+// are not tracked and read as zero.
+long usys_getrusage(int who, struct rusage *usage) {
+  struct rusage ru = {};
+  switch (who) {
+    case RUSAGE_SELF:
+      ru.ru_utime = myproc().GetRuntime().Timeval();
+      break;
+    case RUSAGE_THREAD:
+      ru.ru_utime = mythread().GetRuntime().Timeval();
+      break;
+    case RUSAGE_CHILDREN:
+      break;
+    default:
+      return -EINVAL;
+  }
+  *usage = ru;
+  return 0;
+}
+
 long usys_clock_gettime(clockid_t clockid, struct timespec *tp) {
   if (clockid == CLOCK_THREAD_CPUTIME_ID) {
     *tp = mythread().GetRuntime().Timespec();

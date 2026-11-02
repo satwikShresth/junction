@@ -11,6 +11,7 @@ set(SOURCES_C_CPP
   random.cc
   sched.cc
   sigframe.cc
+  shm.cc
   signal.cc
   time.cc
   trapframe.cc

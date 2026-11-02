@@ -65,7 +65,8 @@ class WaitableChannel {
       });
       if ((reader_is_closed() || writer_is_closed()) && chan_.is_empty())
         return 0;
-      if (signaled) return MakeError(EINTR);
+      // Like Linux: restarted after a SA_RESTART handler (or none), else EINTR.
+      if (signaled) return MakeError(ERESTARTSYS);
     }
 
     // Wake the writer and any pollers.
@@ -107,7 +108,8 @@ class WaitableChannel {
         return !chan_.is_full() || reader_is_closed() || writer_is_closed();
       });
       if (writer_is_closed() || reader_is_closed()) return MakeError(EPIPE);
-      if (signaled) return MakeError(EINTR);
+      // Like Linux: restarted after a SA_RESTART handler (or none), else EINTR.
+      if (signaled) return MakeError(ERESTARTSYS);
     }
 
     // Wake the reader and any pollers.

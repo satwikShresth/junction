@@ -75,7 +75,7 @@ Status<size_t> EventFDFile::Read(std::span<std::byte> buf,
   if (!val_) {
     if (is_nonblocking()) return MakeError(EAGAIN);
     if (!rt::WaitInterruptible(lock_, queue_, [this] { return val_ != 0; }))
-      return MakeError(EINTR);
+      return MakeError(ERESTARTSYS);
   }
 
   if (is_semaphore()) {
@@ -106,7 +106,7 @@ Status<size_t> EventFDFile::Write(std::span<const std::byte> buf,
     if (is_nonblocking()) return MakeError(EAGAIN);
     if (!rt::WaitInterruptible(lock_, queue_,
                                [this, val] { return val + val_ >= val; }))
-      return MakeError(EINTR);
+      return MakeError(ERESTARTSYS);
   }
 
   val_ += val;
