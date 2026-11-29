@@ -42,6 +42,15 @@ endif()
 set(CMAKE_CXX_FLAGS "-Wall -g -fno-stack-protector -march=native -m64 -muintr -mxsavec")
 set(CMAKE_CXX_FLAGS_DEBUG "-DDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-DNDEBUG -O3 -flto=auto -ffast-math -fconcepts-diagnostics-depth=100")
+# -ffast-math at link time pulls in crtfastmath.o, which turns on FTZ/DAZ in
+# MXCSR at startup. kThreads inherit it and uThreads don't switch MXCSR, so
+# every program would run with subnormals flushed to zero. Keep fast-math code
+# generation for Junction itself but leave the FP environment at its default.
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-mno-daz-ftz HAVE_MNO_DAZ_FTZ)
+if(HAVE_MNO_DAZ_FTZ)
+  string(APPEND CMAKE_CXX_FLAGS_RELEASE " -mno-daz-ftz")
+endif()
 
 # Add corrosion: a way to build rust code in Cmake
 include(FetchContent)

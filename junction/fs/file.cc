@@ -419,9 +419,20 @@ size_t DirentToDent(dir_entry &ent, std::span<std::byte> dirp, off_t off) {
 }
 
 template <typename ConvertFn>
-Status<long> DoDirent(IDir &dir, std::span<std::byte> dirp, off_t &off,
+Status<long> DoDirent(File &f, std::span<std::byte> dirp, off_t &off,
                       ConvertFn func) {
-  std::vector<dir_entry> ents = dir.GetDents();
+  IDir &dir = static_cast<IDir &>(f.get_inode_ref());
+  // Linux lists "." and ".." first; the filesystems' GetDents() leave them out.
+  std::vector<dir_entry> ents;
+  ents.push_back({".", dir.get_inum(), kTypeDirectory});
+  std::shared_ptr<DirectoryEntry> parent =
+      f.has_dent() ? f.get_dent_ref().get_parent_ent() : nullptr;
+  ents.push_back(
+      {"..", parent ? parent->get_inode_ref().get_inum() : dir.get_inum(),
+       kTypeDirectory});
+  std::vector<dir_entry> rest = dir.GetDents();
+  ents.insert(ents.end(), std::make_move_iterator(rest.begin()),
+              std::make_move_iterator(rest.end()));
   std::span<std::byte> out = dirp;
   while (static_cast<size_t>(off) < ents.size()) {
     size_t sz = func(ents[off], out, off);
@@ -459,13 +470,11 @@ DirectoryFile::DirectoryFile(unsigned int flags, FileMode mode,
     : File(FileType::kDirectory, flags, mode, std::move(dent)) {}
 
 Status<long> DirectoryFile::GetDents(std::span<std::byte> dirp, off_t *off) {
-  IDir &dir = static_cast<IDir &>(get_inode_ref());
-  return DoDirent(dir, dirp, *off, DirentToDent);
+  return DoDirent(*this, dirp, *off, DirentToDent);
 }
 
 Status<long> DirectoryFile::GetDents64(std::span<std::byte> dirp, off_t *off) {
-  IDir &dir = static_cast<IDir &>(get_inode_ref());
-  return DoDirent(dir, dirp, *off, DirentToDent64);
+  return DoDirent(*this, dirp, *off, DirentToDent64);
 }
 
 SoftLinkFile::SoftLinkFile(unsigned int flags, FileMode mode,
@@ -564,6 +573,24 @@ long usys_fsync(int fd) {
 }
 
 long usys_fdatasync(int fd) { return usys_fsync(fd); }
+
+// sync_file_range only starts or waits for write-back and gives no durability
+// guarantee (fsync/fdatasync do that), so accept it as a hint and validate the
+// arguments as Linux does.
+long usys_sync_file_range(int fd, off_t offset, off_t nbytes,
+                          unsigned int flags) {
+  constexpr unsigned int kValidFlags = SYNC_FILE_RANGE_WAIT_BEFORE |
+                                       SYNC_FILE_RANGE_WRITE |
+                                       SYNC_FILE_RANGE_WAIT_AFTER;
+  if (flags & ~kValidFlags) return -EINVAL;
+  if (offset < 0 || nbytes < 0) return -EINVAL;
+  FileTable &ftbl = myproc().get_file_table();
+  File *f = ftbl.Get(fd);
+  if (unlikely(!f)) return -EBADF;
+  if (f->get_type() == FileType::kSocket || f->get_type() == FileType::kSpecial)
+    return -ESPIPE;
+  return 0;
+}
 
 long usys_dup(int oldfd) {
   FileTable &ftbl = myproc().get_file_table();

@@ -362,6 +362,11 @@ long DoExecve(std::shared_ptr<DirectoryEntry> dent, const char *filename,
 
   myth.OnExec();
 
+  // The new image starts with the default FP environment, as on Linux. The
+  // sysret unwinder doesn't restore FP state, so the values set here are the
+  // ones the program sees.
+  ResetFPControl();
+
   // Set entry_regs to start_tf and use fcall_tf to unwind.
   myth.ReplaceEntryRegs(start_tf).JmpUnwindSysret(myth);
   std::unreachable();

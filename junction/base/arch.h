@@ -80,6 +80,18 @@ inline void ClearUIF() { __builtin_ia32_clui(); }
 // TestUIF returns true if user interrupts are enabled.
 inline bool TestUIF() { return __builtin_ia32_testui(); }
 
+// Default x87 control word and MXCSR that Linux gives a new program image.
+inline constexpr uint16_t kDefaultX87ControlWord = 0x037f;
+inline constexpr uint32_t kDefaultMxcsr = 0x1f80;
+
+// ResetFPControl sets the x87 control word and MXCSR (rounding mode, exception
+// masks, FTZ/DAZ) to their defaults, as execve does on Linux.
+inline void ResetFPControl() {
+  uint16_t cw = kDefaultX87ControlWord;
+  asm volatile("fldcw %0" : : "m"(cw));
+  _mm_setcsr(kDefaultMxcsr);
+}
+
 // XSave structures
 struct xstate_header {
   uint64_t xstate_bv;
