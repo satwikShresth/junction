@@ -39,10 +39,14 @@ case "$1" in
     # grace period kill it; Postgres then runs crash recovery on next start.
     sudo pkill -INT -f "[j]unction_run.*$B/postgres" || true
     for _ in $(seq 5); do
-      pgrep -f "[j]unction_run.*$B/postgres" > /dev/null || exit 0
+      pgrep -f "[j]unction_run.*$B/postgres" > /dev/null || break
       sleep 1
     done
     sudo pkill -KILL -f "[j]unction_run.*$B/postgres" || true
+    # junction_run runs as root, so files Postgres created on the host FS are
+    # root-owned; give them back so the native build can use the same cluster.
+    sudo rm -f $D/postmaster.pid
+    sudo chown -R "$(id -u):$(id -g)" $D
     ;;
   *)
     echo "usage: $0 start [junction flags] | stop" >&2

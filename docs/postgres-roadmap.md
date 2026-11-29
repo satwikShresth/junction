@@ -6,6 +6,69 @@ TUN/TAP networking.
 
 Native baseline: `pgbench -c 4 -T 5` → ~4,600 tps.
 
+## Update 2026-11-29: two-node setup (research plan, week 1)
+
+Nodes: `c6525-100g` × 2 (EPYC 7302P, ConnectX-5), node0 = amd111 (server),
+node1 = amd114 (client). Branch `postgres-exec-backend` at `aaa717e`,
+PostgreSQL 16.15 + `pg-exec-backend-posix-spawn.patch`, `PGDATA` on the spare
+SATA SSD mounted at `/data`. Junction in TAP mode.
+
+**Network path:** node1 → `10.10.1.1` (IP forwarding on node0) → `dtap0` →
+Junction at `192.168.127.7`. On node1: `ip route replace 192.168.127.0/24 via
+10.10.1.1`; in `pg_hba.conf`: `host all all 10.10.1.0/24 trust`.
+
+pgbench 16.15 on node1, 8 clients, 8 threads, 10 s, scale 10, all over the
+experiment link. Indicative only (single runs, no core pinning, TAP mode):
+
+| Workload | Native stock (fork) | Native EXEC_BACKEND | Junction EXEC_BACKEND (TAP) |
+|---|---|---|---|
+| Select-only, prepared (TPS) | 114.7k | 128.7k | 67.6k |
+| TPC-B, prepared (TPS; fsync to SATA SSD) | 12.6k | 13.3k | 9.5k |
+| New connection per txn (`-S -C`) TPS | 2,087 | 1,047 | 699 |
+| — average connection time | 3.2 ms | 6.7 ms | 10.3 ms |
+
+EXEC_BACKEND roughly doubles connection setup on Linux, and Junction adds
+another ~3.7 ms per connection (RQ3 in `docs/research-plan.md`).
+
+**Regression suite** (`make installcheck`, parallel schedule, 220 tests):
+native EXEC_BACKEND passes all 220. On Junction 216 pass, 4 fail:
+
+| Test | Cause | Confirmed by |
+|---|---|---|
+| `numeric`, `money` | **Apps run with FTZ+DAZ set.** MXCSR is `0x9fc0` under Junction vs `0x1f80` natively, so subnormals flush to zero (`1e-308/1e10` gives 0) and Postgres reports underflow errors. Likely from building Junction with `-ffast-math` (crtfastmath sets FTZ/DAZ) and uThreads inheriting MXCSR. Affects every app, not just Postgres. | probe `fp.c` on node0 |
+| `misc_functions` | **`readdir` never returns `.` or `..`** (`pg_ls_dir(..., include_dot => true)`) | same probe |
+| `database` | `sync_file_range` ENOSYS → "could not flush dirty data" warning | `Unsupported system call 277` in the Junction log |
+
+**Fixed the same day: 220/220 on Junction.**
+
+| Bug | Fix |
+|---|---|
+| FTZ+DAZ in every app | `-mno-daz-ftz` on the Release flags (`CMakeLists.txt`), so linking with `-ffast-math` no longer pulls in `crtfastmath.o`; Junction's own code still gets fast-math codegen. `execve` also resets MXCSR to `0x1f80` and the x87 control word to `0x37f` (`ResetFPControl()` in `junction/base/arch.h`, called from `DoExecve`), as Linux does. |
+| No `.`/`..` from `readdir` | `DoDirent` (`junction/fs/file.cc`) emits `.` and `..` (parent's inode; root's parent is itself) before the filesystem's own entries, for every filesystem. |
+| `sync_file_range` ENOSYS | Implemented as a validated hint (`EINVAL` on bad flags or negative range, `EBADF`, `ESPIPE` on sockets); it gives no durability on Linux either. |
+
+Checked with a probe that compares native and Junction (FP environment of the
+first process and after an exec that follows an app setting FTZ, `readdir`,
+`sync_file_range`): identical output. Junction's own suite (`scripts/test.sh
+--no-uintr`): 38/38 pass. pgbench numbers unchanged (67.2k / 9.4k / 700 TPS).
+
+Remaining limitation: Caladan doesn't save MXCSR on uThread switches, so an
+app that changes its rounding mode or FTZ at run time still leaks that setting
+to other threads on the same kThread. Not hit by PostgreSQL.
+
+The Junction log also shows one `Unsupported system call 25:mremap` during the
+suite that no test reported as a failure. Every child start logs
+`could not find a "postgres" to execute`; children still run (not yet
+investigated).
+
+Other week-1 fixes:
+- `run_pg_junction.sh stop` now chowns `PGDATA` back to the user, because
+  `junction_run` runs as root and left root-owned files that broke the native build.
+- `cloudlab/profile.py`: Rust installed system-wide in `/opt/rust` (startup
+  runs as `geniuser`, which broke the build), system-wide git `safe.directory`,
+  spare SSD formatted at `/data`, PostgreSQL build deps, `build.sh -w`,
+  defaults to this fork and branch and `c6525-100g`.
+
 ## Update 2026-11-02: EXEC_BACKEND Postgres runs on Junction
 
 Tested on CloudLab `c6620` (Xeon Gold 5512U, 56 cores, NVMe), TAP networking,
