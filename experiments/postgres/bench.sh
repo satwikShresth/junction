@@ -12,6 +12,7 @@
 #           (transaction pooling, so new client connections don't start new
 #           server backends)
 #   select  select-only, scale 100
+#   tuned   select-only and TPC-B, scale 100 (tuned-baseline comparison)
 #
 # Env: RUNS (3), DURATION (30 s), WARMUP (10 s), CLIENTS ("1 4 16 64 128 256"),
 #      CHURN_CLIENTS ("1 16 64"), SAMPLING (0.05, share of txns logged for
@@ -131,6 +132,10 @@ case $PLAN in
     ;;
   select)
     group select 100 on "$CLIENTS"
+    ;;
+  tuned)
+    group select 100 on "$CLIENTS"
+    group tpcb 100 on "$CLIENTS"
     ;;
   *) echo "unknown plan $PLAN" >&2; exit 1 ;;
 esac

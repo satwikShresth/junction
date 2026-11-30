@@ -29,6 +29,20 @@ NIC_PCI=0000:41:00.0
 NIC_IF=enp65s0f0np0
 PRISTINE=/data/pgdata/pristine
 CORES=${CORES:-0-7}
+# iokerneld puts its (mostly idle) control thread on the first core in its
+# list. With "noht", its always-polling dataplane takes the next whole core,
+# leaving 6 of 8 cores to the runtime. IOK_SIBLING=<hyperthread sibling of the
+# first core> (16 for core 0 on node0) puts the dataplane there instead: both
+# iokernel threads share one physical core and the runtime gets 7.
+IOK_SIBLING=${IOK_SIBLING:-}
+# Postgres huge_pages (on for tuned Linux; Junction's SysV shm has no huge
+# page support, so leave it off there).
+HUGE_PAGES=${HUGE_PAGES:-off}
+# Postgres only uses huge pages for mmap shared memory, not SysV.
+if [ "$HUGE_PAGES" = off ]; then SHM_TYPE=sysv; else SHM_TYPE=mmap; fi
+iok_cores() {
+  if [ -n "$IOK_SIBLING" ]; then echo "$CORES,$IOK_SIBLING"; else echo "noht $CORES"; fi
+}
 KTHREADS=${KTHREADS:-7}
 SHARED_BUFFERS=${SHARED_BUFFERS:-8GB}
 LOGDIR=/data/logs
@@ -36,8 +50,8 @@ mkdir -p $LOGDIR
 
 pgopts() {
   echo "-c shared_buffers=$SHARED_BUFFERS -c max_connections=300" \
-    "-c shared_memory_type=sysv -c dynamic_shared_memory_type=sysv" \
-    "-c huge_pages=off -c logging_collector=off" \
+    "-c shared_memory_type=$SHM_TYPE -c dynamic_shared_memory_type=sysv" \
+    "-c huge_pages=$HUGE_PAGES -c logging_collector=off" \
     "-c max_parallel_workers_per_gather=0" \
     "-c max_wal_size=32GB -c checkpoint_timeout=30min" \
     "-c listen_addresses=* -k /tmp"
@@ -60,7 +74,7 @@ nic() {
       sudo pkill -x iokerneld || true
       sleep 1
       sudo $CAL/scripts/setup_machine.sh nouintr > /dev/null 2>&1 || true
-      sudo nohup $CAL/iokerneld ias noht "$CORES" no_hw_qdel -- \
+      sudo nohup $CAL/iokerneld ias $(iok_cores) no_hw_qdel -- \
         --allow 00:00.0 --vdev=net_tap0 > $LOGDIR/iokerneld-tap.log 2>&1 < /dev/null &
       for _ in $(seq 60); do ip link show dtap0 > /dev/null 2>&1 && break; sleep 0.5; done
       sudo ip addr replace 192.168.127.1/24 dev dtap0
@@ -74,7 +88,7 @@ nic() {
       sleep 1
       sudo $CAL/scripts/setup_machine.sh nouintr > /dev/null 2>&1 || true
       # The core list bounds iokerneld (dataplane) and the runtime together.
-      sudo nohup $CAL/iokerneld ias noht "$CORES" nicpci $NIC_PCI -- \
+      sudo nohup $CAL/iokerneld ias $(iok_cores) nicpci $NIC_PCI -- \
         --allow $NIC_PCI > $LOGDIR/iokerneld-dp.log 2>&1 < /dev/null &
       for _ in $(seq 60); do
         grep -q "running dataplane" $LOGDIR/iokerneld-dp.log 2>/dev/null && return
@@ -132,8 +146,11 @@ start() {
   case $SYS in
     lfork|lexec)
       nic linux
-      taskset -c "$CORES" $B/pg_ctl -D "$D" -o "-p 5432 $(pgopts)" \
-        -l $LOGDIR/server-$SYS-$STORAGE.log -w start > /dev/null
+      if ! taskset -c "$CORES" $B/pg_ctl -D "$D" -o "-p 5432 $(pgopts)" \
+          -l $LOGDIR/server-$SYS-$STORAGE.log -w start > /dev/null; then
+        echo "postgres did not start: $(tail -2 $LOGDIR/server-$SYS-$STORAGE.log)" >&2
+        exit 1
+      fi
       ;;
     jdp|jtap)
       if [ $SYS = jdp ]; then

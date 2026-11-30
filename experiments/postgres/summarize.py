@@ -9,7 +9,7 @@ import statistics
 import sys
 from collections import defaultdict
 
-SYSTEMS = ["lfork", "lexec", "jdp", "jtap"]
+SYSTEMS = ["lfork", "lexec", "jdp", "jtap"]  # others: in order of appearance
 NAMES = {"lfork": "Linux stock", "lexec": "Linux EXEC_BACKEND",
          "jdp": "Junction DirectPath", "jtap": "Junction TAP"}
 
@@ -46,12 +46,14 @@ def fmt_conn(rs):
 
 for key in sorted(data):
     wl, scale, storage, sync = key
-    present = [s for s in SYSTEMS if any(s in data[key][c] for c in data[key])]
+    seen = {s for c in data[key] for s in data[key][c]}
+    present = [s for s in SYSTEMS if s in seen] + \
+        sorted(seen - set(SYSTEMS))
     print(f"\n### {wl}, scale {scale}, {storage}, synchronous_commit={sync}\n")
-    hdr = ["clients"] + [f"{NAMES[s]} TPS" for s in present] + \
-          [f"{NAMES[s]} p99 ms" for s in present]
+    hdr = ["clients"] + [f"{NAMES.get(s, s)} TPS" for s in present] + \
+          [f"{NAMES.get(s, s)} p99 ms" for s in present]
     if wl in ("churn", "churnpool"):
-        hdr += [f"{NAMES[s]} conn ms" for s in present]
+        hdr += [f"{NAMES.get(s, s)} conn ms" for s in present]
     print("| " + " | ".join(hdr) + " |")
     print("|" + "---|" * len(hdr))
     for c in sorted(data[key]):
