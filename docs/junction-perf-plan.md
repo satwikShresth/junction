@@ -435,17 +435,76 @@ statically, but only for the libraries `ldd` lists, not ones loaded later by
 other means. The rewrite overhead above was measured before this change and
 not again; module calls now go through a pointer instead of the PLT.
 
-**Still to do:**
-1. Run the rewritten server on Junction unshared, then shared
-   (`SHTEXT=tree`: the postmaster publishes the copy and outlives its
-   backends). Use poison in the shared correctness run, then compare
-   mispredictions and TPS with the 1a and tuned-Linux numbers.
-2. Only if that works: shared mapping in Junction's ELF loader.
-3. Cheaper backend startup, if connection cost matters (e.g. sharing
-   `.data.rel.ro` constants that only point to code or read-only data).
+#### 1b on Junction (2026-11-30): shared code beats tuned Linux
 
-**Next gate:** item 1. The main question is how much of the TPS gap to tuned
-Linux sharing closes; libc, libm and libz still have one copy per uProc.
+**Correctness.** With one copy of the server's code shared by all backends
+(`SHTEXT=tree`) and poison on, core passes 220/220 on Junction
+(`pg/regress_junction.sh`, TAP network; not run unshared). PL + contrib passes
+123/123 both unshared and shared with poison, combining two runs: in the first,
+`dblink` and `postgres_fdw` failed in both modes because Junction doesn't
+inherit `PGUSER`, and `eval_plan_qual` (which runs after `postgres_fdw`
+passes) didn't run. After passing `PGUSER`, only those two directories were
+rerun; all three tests passed in both modes. No server crashes were logged.
+In smoke tests, the process's memory map had no large anonymous code mapping
+unshared and exactly one when shared.
+
+**Benchmark** (`shared_matrix.sh`, `results/prototype1b/shared.csv`). Scale
+100, `mitigations=off`, the same 8 physical cores, 3 rounds of 20 s per point
+with the block order reversed in round 2, and a fresh server and database copy
+per block. Linux uses `tune_linux.sh` and huge pages, on cores 0–7. Junction
+uses 7 kthreads on cores 1–7; iokerneld uses core 0 and its hyperthread.
+*Before* is the EXEC_BACKEND build used so far, *plain* an ordinary build of
+the tree the tool rewrites, *unshared* and *shared* the rewritten build.
+Poison is off. All 90 runs succeeded. TPS, medians:
+
+| Workload | Clients | Tuned Linux | Before | Plain | Unshared | Shared | Shared ÷ Linux | Worst shared ÷ best Linux | Shared ÷ unshared |
+|---|---|---|---|---|---|---|---|---|---|
+| select | 1 | 22,255 | 23,152 | 23,024 | 22,838 | 22,578 | **1.01×** | 1.00× | 0.99× |
+| select | 16 | 203,138 | 208,220 | 206,545 | 207,758 | 271,513 | **1.34×** | 1.28× | 1.31× |
+| select | 64 | 270,232 | 228,829 | 225,115 | 222,548 | 416,976 | **1.54×** | 1.47× | 1.87× |
+| select | 256 | 264,204 | 217,220 | 217,161 | 212,789 | 411,904 | **1.56×** | 1.48× | 1.94× |
+| tpcb | 16 | 18,559 | 20,865 | 20,880 | 20,618 | 24,563 | **1.32×** | 1.31× | 1.19× |
+| tpcb | 64 | 27,527 | 27,780 | 27,563 | 26,992 | 42,027 | **1.53×** | 1.52× | 1.56× |
+
+User-mode events per transaction on the server cores, medians:
+
+| Workload | Clients | misp: Linux | unshared | shared | kcycles: Linux | unshared | shared |
+|---|---|---|---|---|---|---|---|
+| select | 1 | 90 | 70 | 74 | 40.5 | 51.1 | 51.6 |
+| select | 16 | 122 | 784 | 161 | 55.1 | 109.9 | 76.0 |
+| select | 64 | 98 | 958 | 164 | 53.4 | 103.2 | 55.1 |
+| select | 256 | 92 | 1,010 | 170 | 54.8 | 107.8 | 55.7 |
+| tpcb | 16 | 2,209 | 6,324 | 2,285 | 428.7 | 866.0 | 645.1 |
+| tpcb | 64 | 2,090 | 6,710 | 1,992 | 446.6 | 739.9 | 460.7 |
+
+- **Shared Junction beats tuned Linux at every point with 16 or more clients**
+  (1.32–1.56×), well outside the variation between rounds, and matches it at
+  one client. Without sharing, Junction loses saturated select
+  (0.82–0.85×).
+- **The gain comes with sharing.** Unshared is within about 2% of plain, so
+  neither the rewriting nor its flags explain it. Sharing cuts mispredictions
+  by about 6× for saturated select, to 164–170 per transaction (Linux 92–98),
+  and cycles to Linux's level. It isn't seen at one client, where there is only
+  one copy of the code to learn.
+- **The gain matches the earlier 1.7–1.9× upper bound** (1.87–1.94× over
+  unshared for saturated select), although libc, libm and zlib aren't shared.
+- **TPC-B at 16 clients:** Linux's median, 18.6k TPS, is 12% below its earlier
+  tuned result (21.0k), cause unknown. Against that result, shared would lead
+  by 1.17×, not 1.32×.
+
+**Limits.** One CPU type, one scale, no hyperthreads for Postgres,
+mitigations off, one day. Only average latency was recorded, not p99.
+Connection setup with shared code isn't measured. Shared mode uses the
+`SHTEXT=tree` stand-in, not Junction's loader.
+
+**Still to do:**
+1. Shared Junction vs. tuned Linux with hyperthreads, then with mitigations on
+   (needs a reboot), recording p99.
+2. Connection cost with shared code, with and without pgbouncer. If it
+   matters, make backend startup cheaper (e.g. share `.data.rel.ro` constants
+   that only point to code or read-only data).
+3. Shared mapping in Junction's ELF loader, reference-counted, replacing the
+   stand-in. Or leave this as future work and write up the prototype.
 
 ### 2. Low-load latency and the 4-client dip (2 days)
 
