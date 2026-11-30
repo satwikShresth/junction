@@ -143,6 +143,9 @@ class File : public std::enable_shared_from_this<File> {
     return MakeError(ESPIPE);
   }
   virtual Status<void> Sync() { return {}; }
+  // fdatasync: like Sync() but may skip metadata that isn't needed to read
+  // the data back.
+  virtual Status<void> DataSync() { return Sync(); }
   virtual Status<void *> MMap(void *addr, size_t length, int prot, int flags,
                               off_t off) {
     return MakeError(EINVAL);

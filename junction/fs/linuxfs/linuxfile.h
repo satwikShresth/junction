@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <span>
+#include <syscall.h>
 
 #include "junction/base/error.h"
 #include "junction/fs/file.h"
@@ -24,6 +25,11 @@ class LinuxFile : public SeekableFile {
                       off_t off);
 
   [[nodiscard]] size_t get_size() const override;
+
+  // fsync/fdatasync go to the host file. Without WRITEABLE_LINUX_FS the host
+  // FS is read-only, so there is nothing to flush.
+  Status<void> Sync() override { return HostSync(__NR_fsync); }
+  Status<void> DataSync() override { return HostSync(__NR_fdatasync); }
 
   [[nodiscard]] bool SnapshotShareable() const override { return true; }
 
@@ -50,6 +56,18 @@ class LinuxFile : public SeekableFile {
 
   inline void CheckFd() {
     if (unlikely(fd_ == -1)) EnableFd();
+  }
+
+  Status<void> HostSync([[maybe_unused]] long sysnr) {
+#ifdef WRITEABLE_LINUX_FS
+    CheckFd();
+    long ret = ksyscall(sysnr, fd_);
+    if (ret < 0) {
+      if (ret == -EINTR) return MakeError(ERESTARTSYS);
+      return MakeError(-ret);
+    }
+#endif
+    return {};
   }
 
   // Restore constructor (deferred FD open).

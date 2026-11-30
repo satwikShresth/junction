@@ -1,0 +1,7 @@
+    48.51%  postgres           
+    31.98%  iokerneld          
+    10.52%  [kernel.kallsyms]  
+     5.43%  junction_run       
+     3.51%  libc.so.6          
+     0.05%  libstdc++.so.6.0.33
+     0.00%  perf               

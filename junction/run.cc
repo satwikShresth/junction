@@ -1,14 +1,18 @@
 #include "junction/run.h"
 
+#include <sys/resource.h>
+
 #include <iostream>
 
 #include "junction/base/error.h"
 #include "junction/bindings/log.h"
 #include "junction/bindings/runtime.h"
+#include "junction/bindings/timer.h"
 #include "junction/control/serverless.h"
 #include "junction/fs/stdiofile.h"
 #include "junction/junction.h"
 #include "junction/kernel/exec.h"
+#include "junction/kernel/signal.h"
 #include "junction/run.h"
 #include "junction/snapshot/snapshot.h"
 
@@ -157,6 +161,27 @@ std::pair<std::vector<std::string>, std::vector<std::string_view>> BuildEnvp() {
   return {std::move(envp), std::move(envp_view)};
 }
 
+// Delivers host SIGINT/SIGTERM sent to junction_run to the init process, so
+// that, e.g., a database shuts down cleanly instead of being killed with the
+// whole host process. With no init process left, exit as if killed.
+void ForwardHostTermSignals(std::weak_ptr<Process> init) {
+  rt::Spawn([init = std::move(init)] {
+    while (true) {
+      rt::Sleep(Duration(50 * 1000));
+      int sig = TakeHostTermSignal();
+      if (!sig) continue;
+      std::shared_ptr<Process> p = init.lock();
+      if (!p) {
+        LOG(INFO) << "host signal " << sig << " with no init process; exiting";
+        syscall_exit(128 + sig);
+      }
+      LOG(INFO) << "forwarding host signal " << sig << " to pid "
+                << p->get_pid();
+      p->Signal(sig);
+    }
+  });
+}
+
 void JunctionMain(int argc, char *argv[]) {
   timings().junction_main_start = Time::Now();
   MarkRuntimeReady();
@@ -217,6 +242,8 @@ void JunctionMain(int argc, char *argv[]) {
     if (!tmp) syscall_exit(-1);
     proc = std::move(*tmp);
   }
+
+  ForwardHostTermSignals(proc);
 
   if (proc) {
     if (!function_arg.empty()) {
@@ -292,6 +319,16 @@ int main(int argc, char *argv[]) {
   if (!ret) {
     usage();
     return MakeCError(ret);
+  }
+
+  // Every uProc's host files are open in this one host process, and apps are
+  // told RLIMIT_NOFILE is 1M (kernel/misc.cc). Raise the soft limit to the hard
+  // limit so a multi-process app (e.g., PostgreSQL) doesn't hit EMFILE at 1024.
+  if (struct rlimit rl; getrlimit(RLIMIT_NOFILE, &rl) == 0 &&
+                        rl.rlim_cur < rl.rlim_max) {
+    rl.rlim_cur = rl.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &rl))
+      std::cerr << "warning: could not raise RLIMIT_NOFILE" << std::endl;
   }
 
   int rtret = junction::rt::RuntimeInit(

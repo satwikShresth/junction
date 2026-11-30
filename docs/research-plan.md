@@ -126,21 +126,38 @@ deadline is different.
       rerun the suite to 220/220. Done; Junction's own tests 38/38.
 
 ### Week 2 — DirectPath and baselines
-- [ ] Reserve hugepages, run iokerneld in DirectPath mode on `41:00.0`
-      (mlx5), and get J-dp serving pgbench from node1. Expected risk: the
-      mlx5 setup and steering rules on this kernel.
-- [ ] Write one driver script (`experiments/postgres/bench.sh`) that runs
+- [x] Reserve hugepages, run iokerneld in DirectPath mode on `41:00.0`
+      (mlx5), and get J-dp serving pgbench from node1. Worked with flow
+      steering (`enable_directpath fs`); no mlx5 trouble.
+- [x] Write one driver script (`experiments/postgres/bench.sh`) that runs
       the whole matrix for one system and writes CSV (system, workload,
-      clients, scale, storage, run, tps, p50, p99, p99.9).
-- [ ] Run the full matrix on L-fork and L-exec. Collect the RQ2 profiles.
+      clients, scale, storage, run, tps, p50, p99, p99.9). Plus `server.sh`
+      (start/stop any system on node0), `run_matrix.sh` (drives both nodes),
+      `profile.sh`/`profile_matrix.sh` (RQ2), `summarize.py`,
+      `analyze_rq2.py`.
+- [x] Run the full matrix on L-fork and L-exec. Collect the RQ2 profiles.
+      Also ran it on J-dp (planned for week 3). Results and the five
+      measurement bugs fixed on the way (no-op `fsync` on Junction,
+      RLIMIT_NOFILE, page-cache writeback, `shm_rmid_forced`, client port
+      exhaustion): `docs/results.md`.
 
 ### Week 3 — Junction measurements and analysis
-- [ ] Run the matrix on J-dp (and select-only only on J-tap).
-- [ ] RQ2 counts on Junction, predicted vs. measured table.
-- [ ] RQ3: connection setup time and churn TPS for all four systems, with and
-      without pgbouncer.
-- [ ] Fix any Junction bug that blocks a measurement (likely candidates:
+- [x] Run the matrix on J-dp (done in week 2). Select-only on J-tap
+      (~0.6× L-exec).
+- [x] RQ2 counts on Junction, predicted vs. measured table. The planned
+      "remove kernel time" model predicts 2.3–2.5× against 1.09–1.16×
+      measured; per-transaction cycle/instruction accounting explains the
+      gap (same instructions, user-mode IPC, fewer cycles available).
+- [x] RQ3: connection setup time and churn TPS for all four systems, with and
+      without pgbouncer. L-fork, L-exec, J-dp (J-tap skipped: its packet
+      path is the bottleneck). Junction spawn serialises on the shared host
+      `mmap_lock`; pgbouncer hides it completely.
+- [x] Fix any Junction bug that blocks a measurement (likely candidates:
       `sync_file_range`, clean shutdown on SIGINT, `WIFSIGNALED` wait status).
+      All three done: `sync_file_range` (week 1); `waitpid` reports signal
+      deaths (`experiments/postgres/wait_test.c` matches Linux); host
+      SIGINT/SIGTERM to `junction_run` reach the init process, so
+      `server.sh stop` is a Postgres fast shutdown (0.7 s) instead of a kill.
 
 ### Week 4 — Write-up
 - [ ] Plots: TPS vs. clients (per workload), p99 vs. load, kernel-time

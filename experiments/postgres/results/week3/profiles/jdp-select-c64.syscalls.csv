@@ -1,0 +1,9 @@
+symbol,children_pct,self_pct
+asm_sysvec_apic_timer_interrupt,0.65,0.01
+do_idle,0.55,0.00
+__x64_sys_munmap,0.14,0.00
+handle_softirqs,0.11,0.00
+asm_common_interrupt,0.03,0.00
+__x64_sys_openat,0.00,0.00
+__x64_sys_ioctl,0.00,0.00
+__x64_sys_sched_setaffinity,0.00,0.00

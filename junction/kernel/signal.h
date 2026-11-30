@@ -403,4 +403,9 @@ class alignas(kCacheLineSize) SignalTable {
 
 Status<void> InitSignal();
 
+// Returns and clears the last host SIGINT/SIGTERM sent to junction_run (0 if
+// none); InitSignal installs the handlers that record them. run.cc forwards
+// them to the init process.
+int TakeHostTermSignal();
+
 }  // namespace junction

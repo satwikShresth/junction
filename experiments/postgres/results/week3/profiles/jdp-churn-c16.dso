@@ -1,0 +1,11 @@
+    48.21%  [kernel.kallsyms]   
+    39.81%  iokerneld           
+     6.37%  postgres            
+     2.54%  libc.so.6           
+     2.24%  junction_run        
+     0.72%  ld-linux-x86-64.so.2
+     0.08%  libstdc++.so.6.0.33 
+     0.02%  libm.so.6           
+     0.01%  libz.so.1.3         
+     0.01%  [vdso]              
+     0.00%  perf                

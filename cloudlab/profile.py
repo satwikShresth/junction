@@ -105,6 +105,13 @@ WORKLOAD_EXTRAS = r"""
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   iperf3 wrk memcached libmemcached-tools redis-tools netperf \
   linux-tools-common linux-tools-generic htop
+# pgbench connection churn opens ~2k connections/s; without these the client
+# runs out of ephemeral ports (TIME_WAIT) after one 30 s run.
+printf "net.ipv4.ip_local_port_range = 1024 65535\nnet.ipv4.tcp_tw_reuse = 1\n" \
+  | sudo tee /etc/sysctl.d/90-pgbench-client.conf
+sudo sysctl -p /etc/sysctl.d/90-pgbench-client.conf
+# Reach Junction in TAP mode (192.168.127.7) through node0.
+sudo ip route replace 192.168.127.0/24 via 10.10.1.1
 """
 
 

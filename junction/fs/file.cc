@@ -572,7 +572,14 @@ long usys_fsync(int fd) {
   return 0;
 }
 
-long usys_fdatasync(int fd) { return usys_fsync(fd); }
+long usys_fdatasync(int fd) {
+  FileTable &ftbl = myproc().get_file_table();
+  File *f = ftbl.Get(fd);
+  if (unlikely(!f)) return -EBADF;
+  Status<void> ret = f->DataSync();
+  if (!ret) return MakeCError(ret);
+  return 0;
+}
 
 // sync_file_range only starts or waits for write-back and gives no durability
 // guarantee (fsync/fdatasync do that), so accept it as a hint and validate the

@@ -1,0 +1,16 @@
+symbol,children_pct,self_pct
+do_idle,4.93,0.01
+__x64_sys_fdatasync,2.31,0.01
+asm_common_interrupt,1.34,0.00
+__x64_sys_pwritev2,1.14,0.01
+handle_softirqs,1.00,0.01
+asm_sysvec_apic_timer_interrupt,0.73,0.01
+__x64_sys_munmap,0.15,0.00
+__x64_sys_fsync,0.08,0.00
+entry_SYSCALL_64,0.03,0.01
+__x64_sys_close,0.02,0.00
+__x64_sys_renameat2,0.00,0.00
+__x64_sys_unlinkat,0.00,0.00
+__x64_sys_openat,0.00,0.00
+__x64_sys_sched_setaffinity,0.00,0.00
+__x64_sys_ioctl,0.00,0.00

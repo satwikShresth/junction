@@ -1,0 +1,17 @@
+symbol,children_pct,self_pct
+__x64_sys_poll,20.83,0.06
+__x64_sys_sendto,16.10,0.04
+asm_common_interrupt,14.07,0.06
+handle_softirqs,11.40,0.10
+net_rx_action,8.96,0.20
+__x64_sys_exit_group,4.81,0.00
+__x64_sys_recvfrom,4.76,0.06
+entry_SYSCALL_64,0.83,0.42
+__do_softirq,0.47,0.00
+asm_sysvec_apic_timer_interrupt,0.46,0.00
+do_idle,0.21,0.00
+__x64_sys_openat,0.01,0.00
+__x64_sys_shmdt,0.00,0.00
+__x64_sys_pread64,0.00,0.00
+__x64_sys_write,0.00,0.00
+__x64_sys_ioctl,0.00,0.00

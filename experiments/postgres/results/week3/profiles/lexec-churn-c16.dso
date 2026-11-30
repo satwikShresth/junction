@@ -1,0 +1,8 @@
+    83.07%  [kernel.kallsyms]   
+    11.31%  postgres            
+     3.98%  libc.so.6           
+     1.53%  ld-linux-x86-64.so.2
+     0.05%  libm.so.6           
+     0.03%  [vdso]              
+     0.03%  libz.so.1.3         
+     0.00%  perf                

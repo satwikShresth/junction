@@ -6,6 +6,24 @@ TUN/TAP networking.
 
 Native baseline: `pgbench -c 4 -T 5` → ~4,600 tps.
 
+## Update 2026-11-29 (later): DirectPath and the full matrix (weeks 2–3)
+
+J-dp (iokerneld DirectPath, flow steering, on the ConnectX-5) serves pgbench
+from node1. With 8 cores per system and median of 3 × 30 s runs, J-dp is
+10–24% faster than the same EXEC_BACKEND build on Linux for select-only and
+9–20% faster for TPC-B once 16+ clients saturate the server. Connection
+setup is ~3× slower (21 ms). Full tables and the RQ2 breakdown:
+`docs/results.md`.
+
+Junction changes made for these measurements:
+
+| Change | Why |
+|---|---|
+| `fsync`/`fdatasync` on linuxfs files call the host (`LinuxFile::Sync`, new `File::DataSync`; allowed in the writeable-fs seccomp filter) | They were no-ops: TPC-B commits weren't durable and looked 1.4× faster than Linux |
+| `junction_run` raises the RLIMIT_NOFILE soft limit to the hard limit | All uProcs' host fds share one host process; Postgres hit EMFILE at 64 clients |
+| Signal deaths are kept distinct from exit codes (`kExitBySignal`): `waitpid` gives `WIFSIGNALED`/`WTERMSIG`, `waitid` gives `CLD_KILLED`, `exit()` codes are masked to 8 bits | Postgres saw a crashed child as "exited with code 139" |
+| Host SIGINT/SIGTERM to `junction_run` are recorded by a handler installed with Junction's own restorer and forwarded to the init process by a uThread | Stopping Junction Postgres killed it mid-write (crash recovery on the next start). A plain glibc handler can't be used: its `rt_sigreturn` is trapped by seccomp on a kthread with no uThread and aborts |
+
 ## Update 2026-11-29: two-node setup (research plan, week 1)
 
 Nodes: `c6525-100g` × 2 (EPYC 7302P, ConnectX-5), node0 = amd111 (server),

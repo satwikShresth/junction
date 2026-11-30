@@ -274,9 +274,9 @@ void Process::ProcessFinish() {
     LOG(ERR) << "Failed to dump memory trace";
     syscall_exit(-1);
   }
-  // Check if init has died
+  // Check if init has died; exit like a shell reports it (128 + signo).
   if (unlikely(init_proc.get() == this)) {
-    syscall_exit(xstate_);
+    syscall_exit(ExitedBySignal(xstate_) ? 128 + ExitSignal(xstate_) : xstate_);
     std::unreachable();
   }
 
@@ -449,12 +449,18 @@ void Process::FillWaitInfo(siginfo_t &info) const {
   info.si_pid = get_pid();
   info.si_status = wait_status_;
   info.si_code = WaitStateToSi(wait_state_);
+  if (wait_state_ == kWaitableExited && ExitedBySignal(wait_status_)) {
+    info.si_status = ExitSignal(wait_status_);
+    info.si_code = CLD_KILLED;
+  }
   info.si_uid = 0;
 }
 
 int Process::GetWaitStatus() const {
   switch (wait_state_) {
     case kWaitableExited:
+      // WIFSIGNALED/WTERMSIG for signal deaths, WEXITSTATUS otherwise.
+      if (ExitedBySignal(wait_status_)) return ExitSignal(wait_status_);
       return __W_EXITCODE(wait_status_, 0);
     case kWaitableStopped:
       return __W_STOPCODE(SIGSTOP);
@@ -525,7 +531,10 @@ void Process::DoExit(int status) {
              [this] { return thread_map_.size() == 1; });
   }
 
-  if (status != 0)
+  if (ExitedBySignal(status))
+    LOG(INFO) << "proc: pid " << get_pid() << " killed by signal "
+              << ExitSignal(status);
+  else if (status != 0)
     LOG(INFO) << "proc: pid " << get_pid() << " exiting with code " << status;
 
   vfork_waker_.Wake();
@@ -788,6 +797,8 @@ __noinline Process *gdb_myproc() { return &mythread().get_process(); }
 void usys_exit_group(int status) {
   if (unlikely(GetCfg().strace_enabled()))
     LogSyscallDirect("exit_group", status);
+  // Linux keeps the low 8 bits. kExitBySignal comes from SigKillHandler.
+  if (!ExitedBySignal(status)) status &= 0xff;
   myproc().DoExit(status);
   FinishExit(status);
 }

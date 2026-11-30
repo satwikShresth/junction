@@ -42,6 +42,14 @@ inline constexpr unsigned int kNotWaitable = 0;
 inline constexpr unsigned int kWaitableExited = WEXITED;
 inline constexpr unsigned int kWaitableStopped = WSTOPPED;
 inline constexpr unsigned int kWaitableContinued = WCONTINUED;
+
+// Exit status that records death by a signal: kExitBySignal | signo. Plain
+// exits keep only the low 8 bits (as on Linux), so the two never overlap.
+inline constexpr int kExitBySignal = 1 << 30;
+[[nodiscard]] inline bool ExitedBySignal(int status) {
+  return (status & ~0x7f) == kExitBySignal;
+}
+[[nodiscard]] inline int ExitSignal(int status) { return status & 0x7f; }
 inline constexpr uint64_t kCapabilityFull =
     std::numeric_limits<uint64_t>::max();
 inline constexpr long kMaxCapability = 63;

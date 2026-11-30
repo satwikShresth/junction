@@ -13,6 +13,7 @@ void thread_finish_cede(void);
 void thread_finish_yield(void);
 }
 
+#include <atomic>
 #include <cstring>
 
 #include "junction/bindings/log.h"
@@ -97,7 +98,7 @@ int sigsegv_sigcontext_to_prot(const struct sigcontext &context) {
 // A signal handler that can be injected into a program to cleanly kill it
 extern "C" void SigKillHandler(int signo, siginfo_t *info, void *c) {
   assert_stack_is_aligned();
-  junction_fncall_enter(128 + signo, 0, 0, 0, 0, 0, __NR_exit_group);
+  junction_fncall_enter(kExitBySignal | signo, 0, 0, 0, 0, 0, __NR_exit_group);
   std::unreachable();
 }
 
@@ -536,7 +537,7 @@ void SynchronousKill(Thread &th, const KernelSignalTf &sigframe,
   new_frame.pretcode = 0;  // Won't return
   __nosave_switch_preempt_enable(
       reinterpret_cast<thread_fn_t>(&usys_exit_group),
-      AlignForFunctionEntry(rsp), 128 + signo);
+      AlignForFunctionEntry(rsp), kExitBySignal | signo);
   std::unreachable();
 }
 
@@ -1208,6 +1209,41 @@ extern "C" void RunSignals(long rax) {
   th.get_sighand().DeliverSignals(th.GetTrapframe(), rax);
 }
 
+namespace {
+std::atomic<int> host_term_signal{0};
+
+// Runs on the runtime altstack of whichever kthread the host picked, maybe in
+// Caladan code with no uThread, so it only records the signal and returns
+// (like caladan_signal_handler when preemption is disabled).
+extern "C" void host_term_signal_handler(int signo, siginfo_t *info,
+                                         void *context) {
+  host_term_signal.store(signo, std::memory_order_relaxed);
+}
+}  // namespace
+
+static Status<void> InstallHostTermSignalHandlers() {
+  // Same flags and restorer as the other host handlers: the seccomp filter
+  // only allows rt_sigreturn from Junction's restorer, not glibc's. This also
+  // replaces a SIG_IGN inherited from a shell that started junction_run in
+  // the background. Must run before the seccomp filter is installed.
+  struct sigaction act;
+  sigemptyset(&act.sa_mask);
+  act.sa_sigaction = host_term_signal_handler;
+  act.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
+  if (uintr_enabled)
+    act.sa_restorer = &__kframe_unwind_uiret;
+  else
+    act.sa_restorer = &syscall_rt_sigreturn;
+  for (int sig : {SIGINT, SIGTERM})
+    if (unlikely(base_sigaction_full(sig, &act, nullptr) != 0))
+      return MakeError(errno);
+  return {};
+}
+
+int TakeHostTermSignal() {
+  return host_term_signal.exchange(0, std::memory_order_relaxed);
+}
+
 Status<void> InitSignal() {
   Status<void> ret = InitXsave();
   if (!ret) return ret;
@@ -1239,7 +1275,8 @@ Status<void> InitSignal() {
     }
   }
 
-  return {};
+  return InstallHostTermSignalHandlers();
 }
+
 
 }  // namespace junction
