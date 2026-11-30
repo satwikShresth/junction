@@ -1,0 +1,11 @@
+# started on Sun Nov 29 20:37:13 2026
+
+65444575295,,cycles,11110903537,55.00,,
+27634677364,,instructions,11113100603,55.00,0.42,insn per cycle
+5001101166,,l2_cache_req_stat.ic_dc_hit_in_l2,11114900211,55.00,,
+2425485469,,l2_cache_req_stat.ic_dc_miss_in_l2,11114647866,55.00,,
+252267490,,ls_refills_from_sys.ls_mabresp_lcl_l2,11114821157,55.00,,
+331890182,,ls_refills_from_sys.ls_mabresp_lcl_cache,11113898119,55.00,,
+17379152,,ls_refills_from_sys.ls_mabresp_lcl_dram,11111640203,55.00,,
+0,,ls_refills_from_sys.ls_mabresp_rmt_cache,11110065309,55.00,,
+224344905,,ls_l1_d_tlb_miss.all,11110088660,55.00,,

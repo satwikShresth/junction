@@ -4,8 +4,9 @@
 #
 #   cache_matrix.sh
 #
-# A. Same 8 cores, 64 clients, select and TPC-B: tuned L-exec (same Postgres
-#    binary as Junction) vs. J-dp with 7 runtime cores. Records TPS, cache
+# A. Same 8 cores, 64 clients, select and TPC-B: L-exec (same Postgres binary
+#    and the same SysV shared memory without huge pages as Junction; pinned
+#    NIC interrupts) vs. J-dp with 7 runtime cores. Records TPS, cache
 #    counters on the server cores (cache_stat.sh) and, for Junction, the
 #    Caladan scheduler counters (steals, remote wakes, migrations).
 # B. L3 test, select, 16 clients, 2 server cores: cores 2,3 share one L3;
@@ -50,7 +51,7 @@ stop() { n0 "./server.sh $1 stop > /dev/null"; }
 
 # A. full 8 cores
 n0 "CORES=0-7 ./tune_linux.sh on > /dev/null"
-start lexec CORES=0-7 HUGE_PAGES=on
+start lexec CORES=0-7
 point lexec-select-c64 lexec select 64 0-7
 point lexec-tpcb-c64 lexec tpcb 64 0-7
 stop lexec
@@ -64,7 +65,7 @@ stop jdp
 for pair in 2,3 3,4; do
   tag=${pair/,/}
   n0 "CORES=$pair ./tune_linux.sh on > /dev/null"
-  start lexec CORES=$pair HUGE_PAGES=on
+  start lexec CORES=$pair
   point lexec-l3-$tag lexec select 16 $pair
   stop lexec
   n0 "./tune_linux.sh off > /dev/null; ./server.sh nic linux"

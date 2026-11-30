@@ -285,3 +285,100 @@ Data: `experiments/postgres/results/week3/rq3.csv`.
   (single-threaded pgbouncer plus a client TCP handshake per transaction),
   not on the server. **A connection pooler fully hides Junction's process
   creation cost**, which is how Postgres is usually deployed anyway.
+
+## Against tuned Linux (2026-11-29, late)
+
+The matrix above compares Junction with Linux in its default configuration.
+This section tunes both and turns off the kernel's CPU vulnerability
+mitigations. Data: `experiments/postgres/results/tuned/` (3 runs × 30 s per
+point, median shown).
+
+**Linux (stock Postgres, `lfork`)**, tuned with `tune_linux.sh on`:
+- 8 NIC queues, each queue's interrupt pinned to one of the server cores.
+  With the defaults, the NIC spread its interrupts over all 32 CPUs, so part
+  of Linux's packet processing ran outside its 8 cores.
+- Postgres `huge_pages=on` (mmap shared memory).
+- No socket busy polling. It made Linux slower with 64 backends on 8 cores
+  (select at 64 clients: 137k TPS with 50 µs, 189k without).
+
+**Junction**: iokerneld's two threads share physical core 0
+(`IOK_SIBLING=16`: control thread on CPU 0, polling dataplane on its
+hyperthread, CPU 16), leaving 7 runtime kthreads on cores 1–7. Before
+this, the dataplane took a whole core and Junction ran Postgres on 6 of its
+8 cores.
+
+**"8 + HT"** gives each system the 8 cores' hyperthreads too (Linux CPUs
+0–7,16–23 and 16 NIC queues; Junction 14 kthreads on 1–7,17–23).
+
+**Mitigations**: "off" is node0 rebooted with `mitigations=off`
+(`/etc/default/grub`; the original is `/etc/default/grub.bak-mitigations`).
+With them on, the kernel runs retpolines, STIBP and SRSO "Safe RET" thunks
+on every kernel entry and return.
+
+#### Select-only, scale 100
+
+| clients | cores | mitigations | tuned Linux TPS | Junction TPS | Junction ÷ Linux | Linux p99 ms | Junction p99 ms |
+|---|---|---|---|---|---|---|---|
+| 1 | 8 | on | 18,556 | 20,773 | **1.12×** | 0.07 | 0.06 |
+| 1 | 8 | off | 22,090 | 23,680 | **1.07×** | 0.06 | 0.05 |
+| 1 | 8 + HT | on | 19,206 | 21,620 | **1.13×** | 0.07 | 0.06 |
+| 1 | 8 + HT | off | 22,137 | 23,322 | **1.05×** | 0.05 | 0.05 |
+| 16 | 8 | on | 158,369 | 206,925 | **1.31×** | 0.22 | 0.12 |
+| 16 | 8 | off | 197,816 | 204,267 | **1.03×** | 0.16 | 0.12 |
+| 16 | 8 + HT | on | 164,937 | 202,024 | **1.22×** | 0.18 | 0.13 |
+| 16 | 8 + HT | off | 221,210 | 205,479 | **0.93×** | 0.14 | 0.12 |
+| 64 | 8 | on | 188,478 | 219,934 | **1.17×** | 0.61 | 0.44 |
+| 64 | 8 | off | 272,042 | 224,361 | **0.82×** | 0.42 | 0.45 |
+| 64 | 8 + HT | on | 244,712 | 351,002 | **1.43×** | 0.56 | 0.34 |
+| 64 | 8 + HT | off | 372,091 | 357,788 | **0.96×** | 0.37 | 0.32 |
+| 256 | 8 | on | 191,346 | 212,850 | **1.11×** | 2.40 | 1.58 |
+| 256 | 8 | off | 260,708 | 215,408 | **0.83×** | 1.66 | 1.50 |
+| 256 | 8 + HT | on | 244,414 | 354,462 | **1.45×** | 1.96 | 1.32 |
+| 256 | 8 + HT | off | 415,681 | 350,991 | **0.84×** | 1.16 | 1.34 |
+
+#### TPC-B, scale 100, synchronous_commit=on
+
+| clients | cores | mitigations | tuned Linux TPS | Junction TPS | Junction ÷ Linux | Linux p99 ms | Junction p99 ms |
+|---|---|---|---|---|---|---|---|
+| 1 | 8 | on | 2,206 | 2,447 | **1.11×** | 0.51 | 0.46 |
+| 1 | 8 | off | 2,547 | 2,704 | **1.06×** | 0.44 | 0.42 |
+| 1 | 8 + HT | on | 2,185 | 2,443 | **1.12×** | 0.50 | 0.45 |
+| 1 | 8 + HT | off | 2,549 | 2,671 | **1.05×** | 0.44 | 0.42 |
+| 16 | 8 | on | 17,302 | 23,131 | **1.34×** | 1.60 | 1.01 |
+| 16 | 8 | off | 20,975 | 24,015 | **1.14×** | 1.33 | 0.98 |
+| 16 | 8 + HT | on | 19,231 | 22,771 | **1.18×** | 1.34 | 1.00 |
+| 16 | 8 + HT | off | 24,605 | 23,839 | **0.97×** | 1.04 | 0.96 |
+| 64 | 8 | on | 21,669 | 26,745 | **1.23×** | 6.04 | 5.04 |
+| 64 | 8 | off | 27,923 | 27,637 | **0.99×** | 4.64 | 4.80 |
+| 64 | 8 + HT | on | 27,990 | 42,110 | **1.50×** | 4.76 | 2.75 |
+| 64 | 8 + HT | off | 37,690 | 43,451 | **1.15×** | 3.68 | 2.71 |
+| 256 | 8 | on | 17,351 | 20,791 | **1.20×** | 65.89 | 56.17 |
+| 256 | 8 | off | 21,916 | 21,396 | **0.98×** | 51.85 | 49.80 |
+| 256 | 8 + HT | on | 24,378 | 34,555 | **1.42×** | 53.07 | 39.13 |
+| 256 | 8 + HT | off | 33,303 | 35,459 | **1.06×** | 42.43 | 37.10 |
+
+What this shows:
+
+- **With the mitigations on, Junction beats tuned Linux everywhere**:
+  1.11–1.34× on 8 cores and up to 1.45× (select) and 1.50× (TPC-B) with
+  hyperthreads, with lower p99 at every load.
+- **Turning the mitigations off makes Linux up to 45% faster and leaves
+  Junction almost unchanged** (select at 64 clients: Linux 188k → 272k,
+  Junction 220k → 224k). Junction barely enters the kernel, so it barely
+  pays for the mitigations. Most of its lead over tuned Linux was that cost.
+- **With the mitigations off**:
+  - Select-only, saturated: **Linux wins**, by 17–18% on 8 cores and 4–16%
+    with hyperthreads.
+  - TPC-B: a tie on 8 cores; Junction still wins with hyperthreads
+    (1.15× at 64 clients, 1.06× at 256).
+  - Light load (1 client): Junction keeps a 5–7% lead with equal or lower
+    p99.
+- **Junction scales well with hyperthreads (220k → 358k) but not with load
+  on 7 cores**: it reaches ~205k at 16 clients and only ~225k at 64, while
+  Linux keeps climbing. Its per-transaction cost does not fall with more
+  concurrency the way Linux's does. Explaining this is step 1 of
+  `docs/junction-perf-plan.md` (cache locality of migrating uThreads).
+
+Which baseline is "right" depends on the deployment: most production Linux
+servers run with mitigations on, but a database host that runs no untrusted
+code can turn them off. Both are reported.
