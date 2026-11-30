@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""GCC wrapper for building Postgres with shtext.py (then pg/link.sh and pg/modules.sh).
+
+    ./configure CC=.../pg/shtext-cc CFLAGS=-O2 \\
+        CPPFLAGS="-DEXEC_BACKEND -DWAIT_USE_POLL" --without-icu --prefix=...
+
+Runs gcc unchanged, so the normal build still works. In addition:
+  * after compiling X.c to X.o for the server (not -fPIC, not frontend code),
+    also writes X.o.shtext.s, compiled with the flags shtext.py needs;
+  * after compiling with -fPIC (modules and shared libraries), writes
+    X.o.shmod.s; if SHTEXT_SERVER names the rewritten server, also replaces
+    X.o with the output of "shtext.py module";
+  * if SHTEXT_BSYMBOLIC is set, links shared libraries with -Bsymbolic
+    (pg/modules.sh uses this for libpq);
+  * when linking "postgres", saves the command in postgres.link.json.
+"""
+import json
+import os
+import subprocess
+import sys
+
+SERVER_FLAGS = ["-fPIE", "-fno-common", "-ftls-model=local-exec",
+                "-mno-direct-extern-access", "-fno-asynchronous-unwind-tables"]
+
+
+def main():
+    args = sys.argv[1:]
+    if "-shared" in args and os.environ.get("SHTEXT_BSYMBOLIC"):
+        args.append("-Wl,-Bsymbolic")
+    rc = subprocess.call(["gcc"] + args)
+    if rc:
+        return rc
+    out = args[args.index("-o") + 1] if "-o" in args[:-1] else None
+    srcs = [a for a in args if a.endswith(".c")]
+    if out and os.path.basename(out) == "postgres" and "-c" not in args:
+        with open("postgres.link.json", "w") as f:
+            json.dump({"cwd": os.getcwd(), "args": args}, f)
+        return 0
+    if "-c" not in args or len(srcs) != 1 or "-DFRONTEND" in args:
+        return 0
+    # configure's test programs
+    if os.path.basename(srcs[0]).startswith("conftest"):
+        return 0
+    obj = out or os.path.basename(srcs[0])[:-2] + ".o"
+    pic = "-fPIC" in args
+    a = [x for x in args if x != "-c"]
+    if out:
+        i = a.index("-o")
+        del a[i:i + 2]
+    if pic:
+        rc = subprocess.call(["gcc"] + a + ["-S", "-o", obj + ".shmod.s"])
+        server = os.environ.get("SHTEXT_SERVER")
+        if rc or not server:
+            return rc
+        # Replace the object with one rewritten for a server built by shtext.
+        tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "shtext.py")
+        rc = subprocess.call(["python3", tool, "module", server, obj + ".shmod.s", obj + ".shmod2.s"])
+        return rc or subprocess.call(["as", "-o", obj, obj + ".shmod2.s"])
+    return subprocess.call(["gcc"] + a + SERVER_FLAGS + ["-S", "-o", obj + ".shtext.s"])
+
+
+sys.exit(main())

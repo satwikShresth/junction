@@ -181,6 +181,272 @@ The other factor, now known to need truly identical code addresses:
 - **2 MB pages for code** cut the extra iTLB misses (1.9×) but not the
   mispredictions.
 
+#### 1b prototype results (2026-11-30): the cause is confirmed, sharing code fixes it
+
+**Causal test on Linux** (`aslr_matrix.sh`, `keep_aslr.c`; data:
+`results/prototype1b/aslr.csv`). Same EXEC_BACKEND binary, select-only,
+`mitigations=off`, tuned NIC. The only change: an `LD_PRELOAD` shim keeps ASLR
+on, so each backend gets its own addresses (checked in `/proc/PID/maps` for
+every run). Mean of 2 runs; the Junction column is the one-core table above,
+and at 64 clients the step 0 profile (7 runtime cores).
+
+| Cores, clients | Same: TPS | Distinct: TPS | Same: misp/txn | Distinct: misp/txn | Junction: misp/txn |
+|---|---|---|---|---|---|
+| 1, 1 | 19.7k | 19.7k | 160 | 152 | 77 |
+| 1, 2 | 29.3k | 23.7k | 143 | 443 | 355 |
+| 1, 4 | 30.0k | 19.9k | 138 | 865 | 744 |
+| 1, 8 | 29.2k | 19.0k | 141 | 986 | 942 |
+| 1, 16 | 31.5k | 18.9k | 127 | 1008 | 977 |
+| 8, 64 | 222k | 144k | 134 | 975 | 935 |
+
+Instructions per transaction are unchanged (~44.5k). At 64 clients cycles per
+transaction go from 60k to 107k (Junction: 100k). Distinct addresses alone
+reproduce Junction's penalty. ASLR moves data, stack and library addresses
+as well as code, so this test alone doesn't single out code; the next one and
+`btb_alias` do.
+
+**Shared code in Junction** (`shared_code.c`, `shared_code_run.sh`; data:
+`results/prototype1b/shared_code.csv`). N uProcs on one kthread alternate
+(`sched_yield` after every call) in a generated branchy function, using either
+the copy in their own image or one copy shared by all. Its state is
+thread-local, reached through `%fs`, so it stays per-uProc; each uProc checks
+its final state against its own seed, and all checks passed. No Junction
+change was needed. Mean of 2 runs, per call:
+
+| Branches | uProcs | Private: misp | Shared: misp | Private: kcycles | Shared: kcycles |
+|---|---|---|---|---|---|
+| 1024 | 1 | 1 | 0 | 5.2 | 5.2 |
+| 1024 | 2 | 40 | 5 | 6.6 | 5.4 |
+| 1024 | 4 | 200 | 6 | 11.8 | 5.9 |
+| 1024 | 8 | 401 | 8 | 18.5 | 5.5 |
+| 1024 | 16 | 464 | 7 | 20.3 | 5.6 |
+| 4096 | 1 | 420 | 284 | 34.1 | 28.3 |
+| 4096 | 2 | 1423 | 227 | 67.9 | 27.5 |
+| 4096 | 4 | 1752 | 152 | 76.2 | 26.0 |
+| 4096 | 8 | 1892 | 94 | 79.9 | 24.4 |
+| 4096 | 16 | 1967 | 64 | 82.0 | 23.8 |
+
+Private copies degrade as uProcs are added; a shared copy doesn't.
+(With one uProc and 4k branches the two modes already differ, 34k vs 28k
+cycles. The cause wasn't checked; code placement is one possibility.
+Compare the trend with uProc count, not that one point.)
+
+**What this does not show.** The function is synthetic: no library calls, no
+pointers to globals, one thread per uProc. It shows the mechanism, not a
+Postgres speedup. As an untested upper bound, Junction's 100k cycles per
+select falling to Linux's ~54–60k would be up to ~1.7–1.9× if nothing else
+became the limit; iokerneld or the NIC path could be.
+
+**What Postgres needs** (~1,900 writable symbols, ~450 KB of data):
+1. Globals in thread-local storage, through a build-time tool: accesses become
+   `%fs:sym@tpoff`, and `lea sym(%rip)` becomes a load of the thread pointer
+   plus an offset. It must leave read-only data alone.
+2. A per-process fix-up for initialised pointers to those globals (e.g. the
+   GUC tables): a TLS image can't hold such addresses at link time.
+3. A plan for the GOT. Shared code reaches it PC-relatively, but its entries
+   point to each uProc's own libc. libc also keeps private copies (and their
+   mispredictions) unless its globals are handled too.
+4. Junction's ELF loader mapping one shared copy of text and read-only data
+   per binary, reference-counted so one uProc's exit doesn't unmap it.
+
+#### 1b build tool (2026-11-30): pointers and libc calls work in a small program
+
+`experiments/shtext/` has the tool (`shtext.py`), its startup runtime
+(`shtext_rt.c`) and a 6-file test program. The tool rewrites GCC's assembly
+output, so the C source doesn't change:
+
+- **Globals:** writable data, and constants that contain pointers, move to
+  thread-local storage (`%fs:sym@tpoff`).
+- **Pointers in initialised data** (item 2 above): zeroed in the TLS image and
+  listed in section `shfix`; the runtime fills them in when a process starts.
+  App function pointers point into the shared copy.
+- **libc** (item 3): shared code uses no GOT or PLT. Each external function or
+  variable has a TLS slot holding its address in this process. libc itself
+  isn't shared, so each uProc still runs its own copy.
+- **Sharing:** a stand-in for the Junction loader (item 4, not started). The
+  first process copies its read-only segments and passes the address to its
+  descendants in the environment. It must outlive them.
+
+The test covers pointers to globals, array elements, struct fields, and app
+and libc functions; a jump table; function-pointer equality; `qsort` and
+signal callbacks; `stdout`/`stderr`, `errno`, `malloc` and `setjmp`.
+
+**Checks.** On Linux (`verify_linux.sh`), output matches plain GCC's at
+`-O0` to `-O3`, running in place, from a copy, and from a copy with the
+process's own rewritten code overwritten with `int3` ("poison"). Both controls
+fail as they should: poisoning the code in use traps, and the relocation
+checker rejects plain GCC objects. On Junction (`run_junction.sh`), all 60
+runs match the plain Linux output. Every shared run has exactly one code
+address across all uProcs, and runs with poison on.
+
+**Measurements** (`results/prototype1b/shtext.csv`): one kthread, `-O2`, uProcs
+alternating with `sched_yield`, mean of 2 runs, per call. *Plain* is ordinary
+GCC; *private* is the rewritten build without sharing; *shared* is the
+rewritten build with one copy.
+
+| Branches | uProcs | misp: plain | private | shared | kcycles: plain | private | shared |
+|---|---|---|---|---|---|---|---|
+| 1024 | 1 | 1 | 0 | 0 | 5.2 | 5.2 | 5.2 |
+| 1024 | 2 | 40 | 33 | 6 | 8.6 | 7.9 | 5.4 |
+| 1024 | 4 | 229 | 230 | 6 | 12.7 | 12.6 | 5.4 |
+| 1024 | 8 | 422 | 431 | 7 | 18.8 | 18.9 | 5.4 |
+| 1024 | 16 | 469 | 475 | 6 | 20.5 | 20.6 | 5.4 |
+| 4096 | 1 | 425 | 445 | 883 | 34.8 | 35.7 | 43.0 |
+| 4096 | 2 | 1442 | 1455 | 724 | 68.0 | 68.6 | 39.2 |
+| 4096 | 4 | 1835 | 1816 | 503 | 79.6 | 79.3 | 34.1 |
+| 4096 | 8 | 1954 | 1933 | 361 | 84.0 | 83.5 | 30.5 |
+| 4096 | 16 | 1990 | 1988 | 279 | 86.0 | 86.4 | 28.5 |
+
+- **Sharing works on rewritten code.** At 8 uProcs, cycles fall 3.5× (1k
+  branches) and 2.8× (4k) against plain.
+- **One case is worse:** with 4k branches and one uProc, shared takes 43k
+  cycles against 35k for plain, with twice the mispredictions. In the earlier
+  hand-written test, shared was *faster* at that point. The cause isn't known;
+  code placement is one possibility. With 2 or more uProcs sharing wins at
+  every point.
+- **Rewriting cost:** plain and private execute nearly the same number of
+  instructions, and their cycles differ by under 1% with 1k branches and one
+  uProc. Elsewhere they differ by up to ~8% in either direction. The hot
+  function mostly updates globals directly, the cheapest case. Code that takes
+  addresses of globals or calls libc often will cost more; not measured.
+
+**Limits.**
+- Globals become per-thread and only the main thread's are fixed up, so this
+  suits single-threaded processes only.
+- C only: no constructors (`.init_array`) and no `-g`; anything the rewriter
+  doesn't recognise is an error. It needs every source file at once.
+- Loadable modules weren't handled at this point (Postgres extensions such as
+  `plpgsql` use the server's globals by name); see the next section.
+- TLS size: all of Postgres's writable data and pointer-containing constants
+  (~450 KB) become static TLS, allocated and fixed up at every backend start.
+  The effect on connection setup isn't measured.
+- The checker only looks at relocations in shared code and read-only data.
+
+#### 1b on Postgres, unshared (2026-11-30): regression tests pass on Linux
+
+The whole Postgres 16.15 server (EXEC_BACKEND, with the local
+`postmaster.c` patch) now builds with the tool. It runs on Linux only; it has
+**not** run on Junction or with code shared between backends.
+
+**Build** (`experiments/shtext/pg/`). `shtext-cc` wraps GCC during a normal
+build and saves each server file's assembly. `link.sh` rewrites every file in
+the real `postgres` link together, checks the objects and links. `modules.sh`
+rebuilds the loadable modules. Tree: `/data/src/postgres-shtext`; installs:
+`/data/pg/shtext-plain` (ordinary) and `/data/pg/shtext` (rewritten).
+
+- 813 server files, none rejected: 11,017 pointer fixups, 313 slots (280
+  external). The checker finds no problems in ~219,000 relocations. The
+  static TLS block is 0x6e9e0 bytes (~453 KB).
+- The tool needed two additions: constants defined as offsets into others
+  (`.set .LC30,.LC29+4`), and renaming `main` without touching strings. It
+  also now handles conditional tail calls to external functions.
+
+**Modules.** The server's 705 exported globals are now thread-local. Ordinary
+modules would get a wrong address for them with no error from the dynamic
+linker: `checkmod` finds 178 such references in the 75 unmodified modules.
+`shtext.py module` instead gives each object its own pointer to each global,
+set by a constructor. After rebuilding, `checkmod` finds no problems: 35 of 78
+modules use server globals, through 187 references.
+
+**Tests** (`pg/regress.sh`, Linux, no Postgres crashes logged):
+
+| Suite | Plain | Rewritten | Rewritten, `SHTEXT=self` |
+|---|---|---|---|
+| Core (`installcheck`) | 220/220 | 220/220 | 220/220 |
+| PL + contrib | 123/123 (see below) | 123/123 | not run |
+
+- In the full plain PL + contrib run, `dblink` failed (122/123). It loads
+  `regress.so` from the source tree, which had been rebuilt for the rewritten
+  server. With an ordinary `regress.so`, `dblink` passes when run alone on
+  plain; the full suite wasn't repeated.
+- `SHTEXT=self` runs each process from its own separate copy of the code.
+- **With poison on, `initdb` crashed** (fixed in the next section), in `pg_bindtextdomain`, which modules
+  call from `_PG_init`. This fits a known gap: modules call server functions
+  through their PLT, so they reach the server's *private* copy, not the shared
+  one. Results are still right without poison, but that code isn't shared.
+  Function addresses can also differ between server and modules, so comparing
+  them could go wrong; no test caught this.
+
+**Cost of rewriting** (`pg/overhead.sh`, `results/prototype1b/pg_overhead.csv`).
+Linux, one server core, pgbench over a Unix socket, `mitigations=off`, mean of
+3 runs, no sharing. Event counts are per transaction. *select* is 4 clients,
+scale 10; *connect* opens a new connection for each transaction:
+
+| Workload | Metric | Plain | Rewritten | Change |
+|---|---|---|---|---|
+| select | TPS | 45,818 | 43,826 | -4.3% |
+| select | user instructions (k) | 44.3 | 45.2 | +2.0% |
+| select | user cycles (k) | 43.7 | 46.2 | +5.7% |
+| select | mispredictions | 53 | 53 | -0.6% |
+| select | kernel cycles (k) | 28.1 | 28.8 | +2.6% |
+| connect | TPS | 406 | 381 | -6.2% |
+| connect | user instructions (k) | 4,296 | 4,499 | +4.7% |
+| connect | user cycles (k) | 3,186 | 3,327 | +4.4% |
+| connect | mispredictions | 23,896 | 24,863 | +4.0% |
+| connect | kernel cycles (k) | 4,828 | 5,214 | +8.0% |
+
+The comparison includes the flags the tool needs (e.g.
+`-mno-direct-extern-access`), which the plain build doesn't use. So this is
+the cost of the whole approach, not of the rewriting alone. The connection
+cost should come from setting up the larger TLS block and the 11,017 fixups,
+but that split isn't measured.
+
+**What it means for 1b.** On Linux the select cost (~6% more user cycles) is
+small next to the 78% extra cycles that separate addresses cause at 64
+clients (`aslr.csv`). Whether sharing recovers that on Junction still has to be measured.
+
+#### 1b module calls (2026-11-30): all tests pass with private code poisoned
+
+This closes the module gap above (the poison crash in `pg_bindtextdomain`).
+Still Linux only, with one separate code copy per process, not shared.
+
+- **Modules.** `shtext.py module` now sends calls, function addresses and
+  pointers in initialised data that refer to the server's code or constants
+  through per-object pointers. A constructor sets them using
+  `shtext_translate()` (`shtext_rt.c`), which moves an address into the copy in
+  use only if it lies in the server's own read-only segments. A module's
+  hidden function that shares a server function's name is left alone.
+- **libpq.** With that fixed, `dblink` and `postgres_fdw` still crashed under
+  poison, in `pg_char_to_encoding`. libpq and the server both export that name
+  (also `pg_encoding_to_char`, `pg_utf_mblen`, `lo_read` and `lo_write`), and
+  the dynamic linker sends libpq's own calls to the server's version. Stock
+  Postgres has the same clash. Clients also load libpq, so it can't use module
+  mode; the rewritten install has its own libpq, linked with `-Bsymbolic`, and
+  its modules load that one. The plain install's libpq is unchanged.
+
+| Check | Before | After |
+|---|---|---|
+| `checkmod`: module references to the server's private copy | 2,110 (75 installed modules) | 0 (78, with test modules) |
+| `checklib`: libraries binding to server symbols (5 libraries, including libc) | 6, all in libpq | 0 |
+
+| Suite | Normal | `SHTEXT=self SHTEXT_POISON=1` |
+|---|---|---|
+| Core | 220/220 | 220/220 |
+| PL + contrib | 123/123 | 123/123 |
+
+No `int3` traps were logged in these runs. As a control, poisoning the code in
+use (`SHTEXT=off SHTEXT_POISON=1`) still traps at once. The small-program
+checks pass at all four optimisation levels.
+
+**What poison doesn't cover.** It overwrites only the rewritten code, not
+read-only data, so a stray read of private constants would go unnoticed. It
+only catches code the tests run; `checkmod` and `checklib` cover the rest
+statically, but only for the libraries `ldd` lists, not ones loaded later by
+other means. The rewrite overhead above was measured before this change and
+not again; module calls now go through a pointer instead of the PLT.
+
+**Still to do:**
+1. Run the rewritten server on Junction unshared, then shared
+   (`SHTEXT=tree`: the postmaster publishes the copy and outlives its
+   backends). Use poison in the shared correctness run, then compare
+   mispredictions and TPS with the 1a and tuned-Linux numbers.
+2. Only if that works: shared mapping in Junction's ELF loader.
+3. Cheaper backend startup, if connection cost matters (e.g. sharing
+   `.data.rel.ro` constants that only point to code or read-only data).
+
+**Next gate:** item 1. The main question is how much of the TPS gap to tuned
+Linux sharing closes; libc, libm and libz still have one copy per uProc.
+
 ### 2. Low-load latency and the 4-client dip (2 days)
 
 - At 4 clients Junction is 6–14% slower. Try `runtime_spinning_kthreads`

@@ -1,0 +1,13 @@
+build,workload,run,tps,kinstr_user,kcyc_user,misp,kcyc_kernel
+plain,select,1,45483,44.3,44.2,57,28.2
+plain,connect,1,409,4296.5,3183.1,24049,4790.9
+rewritten,select,1,43647,45.1,46.3,54,29.1
+rewritten,connect,1,381,4493.9,3329.9,25015,5217.7
+rewritten,select,2,43971,45.2,46.1,52,28.6
+rewritten,connect,2,382,4500.9,3319.7,24744,5206.1
+plain,select,2,46049,44.2,43.3,51,28.1
+plain,connect,2,404,4294.1,3188.7,23892,4864.2
+plain,select,3,45922,44.4,43.7,52,27.9
+plain,connect,3,406,4298.8,3187.2,23748,4827.9
+rewritten,select,3,43861,45.2,46.3,53,28.7
+rewritten,connect,3,381,4501.1,3331.5,24830,5219.0

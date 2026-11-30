@@ -18,7 +18,10 @@
 #          tmpfs  PGDATA in memory (/mnt/pgtmpfs)
 #
 # Env: CORES (Linux cpu list, default 0-7), KTHREADS (Junction, default 7),
-#      SHARED_BUFFERS (default 8GB).
+#      SHARED_BUFFERS (default 8GB), PG_PRELOAD (library to LD_PRELOAD into
+#      Linux Postgres; aslr_matrix.sh), PG_PREFIX (Postgres install to use
+#      instead of the system's default one; stop needs it too), JUNCTION_ENV
+#      (space-separated NAME=value settings for Postgres under Junction).
 set -e
 set -f  # pgopts contains listen_addresses=*
 
@@ -57,7 +60,10 @@ pgopts() {
     "-c listen_addresses=* -k /tmp"
 }
 
-bindir() { [ "$1" = lfork ] && echo /data/pg/vanilla/bin || echo /data/pg/execbackend/bin; }
+bindir() {
+  if [ -n "$PG_PREFIX" ]; then echo "$PG_PREFIX/bin"; return; fi
+  [ "$1" = lfork ] && echo /data/pg/vanilla/bin || echo /data/pg/execbackend/bin
+}
 datadir() { [ "$2" = tmpfs ] && echo /mnt/pgtmpfs/run || echo /data/pgdata/run; }
 
 iok_running() { pgrep -x iokerneld > /dev/null; }
@@ -146,7 +152,7 @@ start() {
   case $SYS in
     lfork|lexec)
       nic linux
-      if ! taskset -c "$CORES" $B/pg_ctl -D "$D" -o "-p 5432 $(pgopts)" \
+      if ! env ${PG_PRELOAD:+LD_PRELOAD=$PG_PRELOAD} taskset -c "$CORES" $B/pg_ctl -D "$D" -o "-p 5432 $(pgopts)" \
           -l $LOGDIR/server-$SYS-$STORAGE.log -w start > /dev/null; then
         echo "postgres did not start: $(tail -2 $LOGDIR/server-$SYS-$STORAGE.log)" >&2
         exit 1
@@ -176,9 +182,11 @@ EOF
       # Remove the old log first, or the wait below can match its "ready" line
       # before the background job truncates it.
       rm -f $LOGDIR/server-$SYS-$STORAGE.log
-      # shellcheck disable=SC2046
+      JENV=
+      for v in $JUNCTION_ENV; do JENV="$JENV -E $v"; done
+      # shellcheck disable=SC2046,SC2086
       sudo -E nohup $JB/junction_run $LOGDIR/junction-$SYS.config \
-        -u "$(id -u)" -g "$(id -g)" -- $B/postgres -D "$D" -p 5433 $(pgopts) \
+        -u "$(id -u)" -g "$(id -g)" $JENV -- $B/postgres -D "$D" -p 5433 $(pgopts) \
         > $LOGDIR/server-$SYS-$STORAGE.log 2>&1 < /dev/null &
       for _ in $(seq 240); do
         grep -q "ready to accept connections" $LOGDIR/server-$SYS-$STORAGE.log 2>/dev/null && break
