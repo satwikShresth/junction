@@ -489,17 +489,73 @@ User-mode events per transaction on the server cores, medians:
 - **The gain matches the earlier 1.7–1.9× upper bound** (1.87–1.94× over
   unshared for saturated select), although libc, libm and zlib aren't shared.
 - **TPC-B at 16 clients:** Linux's median, 18.6k TPS, is 12% below its earlier
-  tuned result (21.0k), cause unknown. Against that result, shared would lead
-  by 1.17×, not 1.32×.
+  tuned result (21.0k), cause unknown. The EXEC_BACKEND build is 13% below its
+  earlier result too (24.0k → 20.9k), so this isn't specific to Linux; see the
+  next section.
 
 **Limits.** One CPU type, one scale, no hyperthreads for Postgres,
 mitigations off, one day. Only average latency was recorded, not p99.
 Connection setup with shared code isn't measured. Shared mode uses the
 `SHTEXT=tree` stand-in, not Junction's loader.
 
+#### 1b with hyperthreads and p99 (2026-11-30)
+
+`latency_matrix.sh`, `results/prototype1b/latency.csv`. Same scale (100),
+`mitigations=off` and 3 × 20 s rounds as above, with block order reversed in
+round 2. All 108 runs succeeded. *8* is 8 physical cores as above. *8 + HT*
+adds their hyperthreads: Linux on CPUs 0–7,16–23 with 16 NIC queues; Junction
+with 14 kthreads on 1–7,17–23 and iokerneld on CPUs 0 and 16. *Before* is the
+EXEC_BACKEND build used before sharing. Values are medians; p99 in ms, from
+pgbench's 5% transaction log. *Client busy* is the CPU use of the whole client
+machine during shared Junction's runs:
+
+| Cores | Workload | Clients | Tuned Linux TPS | Before TPS | Shared TPS | Shared ÷ Linux | Worst shared ÷ best Linux | Linux p99 | Before p99 | Shared p99 | Client busy |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8 | select | 1 | 21,808 | 23,023 | 22,439 | **1.03×** | 1.00× | 0.06 | 0.06 | 0.06 | 2% |
+| 8 | select | 16 | 198,408 | 209,424 | 259,119 | **1.31×** | 1.28× | 0.16 | 0.12 | 0.10 | 22% |
+| 8 | select | 64 | 268,775 | 225,580 | 429,877 | **1.60×** | 1.52× | 0.42 | 0.46 | 0.28 | 47% |
+| 8 | select | 256 | 259,019 | 215,618 | 414,045 | **1.60×** | 1.56× | 1.68 | 1.50 | 0.87 | 50% |
+| 8 | tpcb | 16 | 18,680 | 20,606 | 25,701 | **1.38×** | 1.22× | 1.34 | 1.13 | 0.89 | 14% |
+| 8 | tpcb | 64 | 27,628 | 27,757 | 41,680 | **1.51×** | 1.50× | 4.65 | 4.61 | 3.10 | 29% |
+| 8 + HT | select | 1 | 22,224 | 22,318 | 22,070 | **0.99×** | 0.98× | 0.06 | 0.06 | 0.06 | 1% |
+| 8 + HT | select | 16 | 228,103 | 206,152 | 256,313 | **1.12×** | 1.06× | 0.13 | 0.12 | 0.11 | 23% |
+| 8 + HT | select | 64 | 380,476 | 359,941 | 537,565 | **1.41×** | 1.40× | 0.36 | 0.33 | 0.23 | 60% |
+| 8 + HT | select | 256 | 413,822 | 354,927 | 601,657 | **1.45×** | 1.43× | 1.14 | 1.36 | 0.77 | 65% |
+| 8 + HT | tpcb | 16 | 22,443 | 21,068 | 25,288 | **1.13×** | 1.06× | 1.06 | 1.08 | 0.90 | 14% |
+| 8 + HT | tpcb | 64 | 38,018 | 43,819 | 58,068 | **1.53×** | 1.48× | 3.61 | 2.70 | 1.96 | 43% |
+
+- **With 16 or more clients, shared Junction has higher TPS and lower p99 than
+  tuned Linux at every point.** TPS is 1.31–1.60× on 8 cores and 1.12–1.53×
+  with hyperthreads, and its slowest round beats Linux's fastest at each of
+  these points. At one client, TPS is within 3% of Linux's and p99 is no
+  better (0.06 ms for both).
+- **Hyperthreads narrow the lead except on TPC-B at 64 clients.** For select,
+  it goes from 1.60× to 1.41× at 64 clients and from 1.60× to 1.45× at 256. At
+  16 clients it is smallest: 1.12× for select and 1.13× for TPC-B. TPC-B at
+  64 is 1.51× without hyperthreads and 1.53× with them.
+- **p99.9 on TPC-B is about 40 ms for every system**, so shared code doesn't
+  help there. The cause wasn't checked; WAL flushes to the SSD are one
+  possibility.
+- **The client may affect the fastest points.** This script uses up to 32
+  pgbench threads (16 before), so p99 at 64 and 256 clients can't be compared
+  with earlier results. In a smoke test (one run each, shared, hyperthreads,
+  select, 256 clients), TPS was the same with 16 and 32 threads (600k and
+  602k), but p99 fell from 1.12 to 0.76 ms. At 602k TPS the client machine is
+  65% busy, so a client limit on latency isn't ruled out.
+- **One outlier:** Linux select at 16 clients on 8 cores fell to 168.5k TPS in
+  round 2 (198k and 199k in the others). The median isn't affected.
+- **TPC-B at 16 clients, corrected.** The previous section compared shared
+  Junction with Linux's earlier tuned result. That was unfair: on 8 cores,
+  both systems are slower than in that run (Linux 21.0k → 18.7k, the
+  EXEC_BACKEND build 24.0k → 20.6k), and with hyperthreads too (24.6k → 22.4k
+  and 23.8k → 21.1k). The cause isn't known. Compare systems only within the
+  same run.
+
+**Limits.** One CPU type, one scale, mitigations off, one day, and the
+`SHTEXT=tree` stand-in. Connection setup with shared code isn't measured.
+
 **Still to do:**
-1. Shared Junction vs. tuned Linux with hyperthreads, then with mitigations on
-   (needs a reboot), recording p99.
+1. Shared Junction vs. tuned Linux with mitigations on (needs a reboot).
 2. Connection cost with shared code, with and without pgbouncer. If it
    matters, make backend startup cheaper (e.g. share `.data.rel.ro` constants
    that only point to code or read-only data).
