@@ -13,5 +13,5 @@ find "$WORK/rw" -name '*.s' -print0 | xargs -0 -P "$(nproc)" -I{} sh -c 'as -o "
 python3 shtext.py check "$WORK"/rw/*.o
 gcc -O2 -fPIE -Wall -c -o "$WORK/shtext_rt.o" "$H/shtext_rt.c"
 mapfile -t rest < <(python3 -c 'import json,sys; print("\n".join(a for a in json.load(open(sys.argv[1]))["rest"] if not a.startswith("-L")))' "$WORK/link.json")
-gcc -pie -Wl,-z,text -o "$WORK/postgres" "$WORK/shtext_rt.o" "$WORK"/rw/*.o "${rest[@]}"
+gcc -pie -Wl,-z,text -Wl,--build-id -o "$WORK/postgres" "$WORK/shtext_rt.o" "$WORK"/rw/*.o "${rest[@]}"
 readelf -lW "$WORK/postgres" | grep -E "LOAD|TLS|Type"

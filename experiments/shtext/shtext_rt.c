@@ -7,6 +7,8 @@
 //   SHTEXT=tree       (Junction) the first process publishes a copy and
 //                     passes its address down in SHTEXT_BASE; its
 //                     descendants run the same copy. It must outlive them.
+//   SHTEXT_FULLCHECK=1 (with tree) compare all of the published code with this
+//                     process's own copy, not just the page with the build ID
 //   SHTEXT_POISON=1   overwrite this process's own copy of the rewritten code
 //                     with int3, so anything that strays out of the shared
 //                     copy crashes (with SHTEXT off it must crash at once)
@@ -101,10 +103,15 @@ int main(int argc, char **argv, char **envp) {
 
   if (mode && !strcmp(mode, "tree") && inherited) {
     base = (const char *)strtoull(inherited, NULL, 16);
-    // Only run the published copy if it is exactly this program's code.
-    if (memcmp(base + (__start_shtext_code - __ehdr_start), __start_shtext_code,
+    // Only run the published copy if it is this program's code. The first
+    // page holds the ELF headers and the build ID (link with --build-id),
+    // which differs between builds. Comparing all the code instead would
+    // fault in this process's whole private copy on every start.
+    if (memcmp(base, __ehdr_start, 4096)) die("published code doesn't match this binary");
+    if (getenv("SHTEXT_FULLCHECK") &&
+        memcmp(base + (__start_shtext_code - __ehdr_start), __start_shtext_code,
                __stop_shtext_code - __start_shtext_code))
-      die("published code doesn't match this binary");
+      die("published code doesn't match this binary (full check)");
   } else if (mode && (!strcmp(mode, "self") || !strcmp(mode, "tree"))) {
     base = publish(ro_length());
     if (!strcmp(mode, "tree")) {

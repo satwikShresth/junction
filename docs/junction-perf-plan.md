@@ -554,11 +554,78 @@ machine during shared Junction's runs:
 **Limits.** One CPU type, one scale, mitigations off, one day, and the
 `SHTEXT=tree` stand-in. Connection setup with shared code isn't measured.
 
+#### 1b connection cost (2026-12-01): sharing doesn't slow new connections
+
+**Prototype flaw fixed first.** With `SHTEXT=tree`, every new process compared
+all of the published code (~5 MB) with its own copy, which touches its whole
+private copy. A loader that maps the code wouldn't do this. `shtext_rt.c` now
+compares only the first page, which holds the ELF headers and build ID (the
+server is linked with `--build-id`); `SHTEXT_FULLCHECK=1` restores the old
+check. The earlier benchmarks keep connections open, so it only ran when
+connections were set up. After relinking, the static checks pass, and core
+passes 220/220 on Junction with shared code and poison; PL + contrib wasn't
+rerun.
+
+**Benchmark** (`churn_matrix.sh`, `results/prototype1b/churn.csv`): select-only
+with a new connection per transaction (`pgbench -S -C`), scale 100,
+`mitigations=off`, 8 physical cores (layout as above), 3 × 20 s rounds with
+the order reversed in round 2, medians. *churn* connects directly, so each
+connection starts a backend. *churnpool* goes through 8 pgbouncer processes
+with 4 server connections each. *Plain*, *unshared* and *shared* are as above;
+*full check* is shared with the old check. All 90 runs succeeded, with no
+failed transactions. TPS:
+
+| Workload | Clients | Tuned Linux | Before | Plain | Unshared | Shared | Full check | Shared ÷ Linux | Shared ÷ plain | Shared ÷ unshared |
+|---|---|---|---|---|---|---|---|---|---|---|
+| churn | 1 | 560 | 416 | 425 | 401 | 431 | 303 | 0.77× | 1.01× | 1.07× |
+| churn | 16 | 3,128 | 1,104 | 1,027 | 986 | 1,160 | 978 | 0.37× | 1.13× | 1.18× |
+| churn | 64 | 3,130 | 1,112 | 1,008 | 959 | 1,169 | 960 | 0.37× | 1.16× | 1.22× |
+| churnpool | 16 | 25,303 | 25,365 | 25,618 | 25,920 | 25,838 | 26,727 | 1.02× | 1.01× | 1.00× |
+| churnpool | 64 | 32,466 | 32,441 | 32,396 | 32,470 | 32,484 | 32,498 | 1.00× | 1.00× | 1.00× |
+
+Direct connections: average connection time reported by pgbench (ms), and
+millions of cycles per transaction on the server cores:
+
+| Clients | conn: Linux | plain | shared | user: Linux | plain | shared | kernel: Linux | plain | shared |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1.3 | 1.9 | 1.9 | 1.9 | 3.6 | 3.7 | 4.7 | 4.0 | 3.7 |
+| 16 | 3.7 | 14.6 | 13.1 | 2.1 | 4.4 | 4.3 | 6.0 | 9.5 | 8.0 |
+| 64 | 8.7 | 31.4 | 27.1 | 2.1 | 4.6 | 4.5 | 6.1 | 9.5 | 8.3 |
+
+- **Sharing doesn't slow new connections.** Shared is 1.01–1.16× plain and
+  1.07–1.22× unshared. Against *before* (the EXEC_BACKEND build used for
+  earlier results) it is 1.04–1.05×.
+- **Rewriting alone costs 4–6%** (unshared vs plain); sharing more than makes
+  up for it. Shared uses fewer kernel cycles than unshared (13–19% fewer),
+  which fits fewer page faults on private code; this wasn't checked directly.
+- **Junction is much slower than Linux at direct connections**, with or
+  without sharing: shared is 0.77× Linux at 1 client and 0.37× at 16 and 64.
+  Linux forks; the Junction builds start each backend by loading the binary
+  again (EXEC_BACKEND). That gap was there before 1b (RQ3), and sharing
+  doesn't close it. Adding the rewritten build's 11,017 fixups at startup
+  also costs something; it isn't measured separately.
+- **pgbouncer hides the difference, but this run can't rank the servers.**
+  Every system gets nearly the same TPS (25.3–26.7k at 16 clients,
+  32.4–32.5k at 64), so pgbouncer or the client is probably the limit. Server
+  CPU use does differ: total cycles per transaction at 64 clients are 109k
+  shared, 170k plain and 239k Linux.
+- **The old full check was expensive** for direct connections: it lowered
+  TPS by 30% at 1 client, 16% at 16 and 18% at 64. With pgbouncer it made no
+  clear difference.
+- **Not explained:** *plain* is 7–9% slower than *before* at 16 and 64 clients
+  (2% faster at 1). They differ in build (*before* has `--enable-debug`).
+  Where possible, compare shared with plain, which is built from the same
+  tree.
+
+**Limits.** As above, plus: only select, only scale 100, and the server log
+check for crashes covers only the last block, since each block replaces the
+log.
+
 **Still to do:**
 1. Shared Junction vs. tuned Linux with mitigations on (needs a reboot).
-2. Connection cost with shared code, with and without pgbouncer. If it
-   matters, make backend startup cheaper (e.g. share `.data.rel.ro` constants
-   that only point to code or read-only data).
+2. Faster connection setup, if direct connections matter. Sharing doesn't
+   close the gap to `fork`; see step 4 for options, and consider sharing
+   `.data.rel.ro` constants that only point to code or read-only data.
 3. Shared mapping in Junction's ELF loader, reference-counted, replacing the
    stand-in. Or leave this as future work and write up the prototype.
 

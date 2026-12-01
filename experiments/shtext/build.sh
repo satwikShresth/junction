@@ -23,4 +23,4 @@ python3 shtext.py rewrite "$OUT/rw" "$OUT"/s/*.s
 for s in "$OUT"/rw/*.s; do gcc -c -o "${s%.s}.o" "$s"; done
 python3 shtext.py check "$OUT"/rw/*.o
 gcc -O2 -fPIE -Wall -c -o "$OUT/shtext_rt.o" shtext_rt.c
-gcc -pie -Wl,-z,text -o "$OUT/shtext" "$OUT/shtext_rt.o" "$OUT"/rw/*.o
+gcc -pie -Wl,-z,text -Wl,--build-id -o "$OUT/shtext" "$OUT/shtext_rt.o" "$OUT"/rw/*.o
